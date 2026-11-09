@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(aimon VERSION 1.3.18 LANGUAGES CXX)
+project(aimon VERSION 1.3.19 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -645,5 +645,18 @@ if(LIBCONFIGPP_LIBRARY_DIRS)
 endif()
 if(CPPUTEST_LIBRARY_DIRS)
     target_link_directories(test_mcp_streamable_http PRIVATE ${CPPUTEST_LIBRARY_DIRS})
+endif()
+
+aimon_add_claude_test(test_notification_scanner_cache LIBCONFIG
+    SOURCES test/TestNotificationScannerCache.cxx ${LIB_SOURCES})
+target_include_directories(test_notification_scanner_cache PRIVATE
+    ${MOSQUITTO_INCLUDE_DIRS}
+    ${CURSES_INCLUDE_DIRS})
+target_link_libraries(test_notification_scanner_cache PRIVATE
+    ${MOSQUITTO_LIBRARIES}
+    ${CURSES_LIBRARIES}
+    ${RAPIDCHECK_LIBRARY})
+if(MOSQUITTO_LIBRARY_DIRS)
+    target_link_directories(test_notification_scanner_cache PRIVATE ${MOSQUITTO_LIBRARY_DIRS})
 endif()
 

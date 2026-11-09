@@ -12,11 +12,15 @@
 #include <thread>
 #include <functional>
 #include <map>
+#include <set>
+#include <vector>
 #include <queue>
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include "StateStore.hxx"
 #include "HistoryStore.hxx"
 #include "ConfigManager.hxx"
@@ -117,8 +121,93 @@ public:
         return _config.port;
     }
 
+    struct FileStamp {
+        int64_t mtimeTicks = -1;
+        uintmax_t fileSize = 0;
+        bool exists = false;
+
+        bool operator==(const FileStamp& other) const {
+            return exists == other.exists &&
+                   mtimeTicks == other.mtimeTicks &&
+                   fileSize == other.fileSize;
+        }
+
+        bool operator!=(const FileStamp& other) const {
+            return !(*this == other);
+        }
+    };
+
+    struct SqliteFileStamp {
+        FileStamp db;
+        FileStamp wal;
+        FileStamp shm;
+
+        bool operator==(const SqliteFileStamp& other) const {
+            return db == other.db && wal == other.wal && shm == other.shm;
+        }
+
+        bool operator!=(const SqliteFileStamp& other) const {
+            return !(*this == other);
+        }
+    };
+
+    struct DbConvSummary {
+        std::string id;
+        std::string title;
+        std::string preview;
+        int stepCount = 0;
+        uint64_t lastModifiedSec = 0;
+        std::string workspacePath;
+        std::string workspaceShort;
+        std::string status;
+        std::string parentConversationId;
+        int nestingDepth = 0;
+        std::string agentName;
+    };
+
+    uint64_t metadataParseCount() const {
+        return _metadataParseCount.load(std::memory_order_relaxed);
+    }
+
+    uint64_t summariesDbQueryCount() const {
+        return _summariesDbQueryCount.load(std::memory_order_relaxed);
+    }
+
+    uint64_t cursorStoreDbOpenCount() const {
+        return _cursorStoreDbOpenCount.load(std::memory_order_relaxed);
+    }
+
+    uint64_t transcriptFullReadCount() const {
+        return _transcriptFullReadCount.load(std::memory_order_relaxed);
+    }
+
+    uint64_t transcriptTailReadCount() const {
+        return _transcriptTailReadCount.load(std::memory_order_relaxed);
+    }
+
+    void resetNotificationScannerCounters() {
+        _metadataParseCount.store(0, std::memory_order_relaxed);
+        _summariesDbQueryCount.store(0, std::memory_order_relaxed);
+        _cursorStoreDbOpenCount.store(0, std::memory_order_relaxed);
+        _transcriptFullReadCount.store(0, std::memory_order_relaxed);
+        _transcriptTailReadCount.store(0, std::memory_order_relaxed);
+    }
+
 private:
     void setupRoutes();
+
+    void loadCachedAntigravityMetadata(
+        const std::filesystem::path& metaCachePath,
+        std::set<std::string>& subagentIds);
+    void loadCachedConversationSummaries(
+        const std::filesystem::path& summariesDbPath,
+        std::map<std::string, std::string>& summariesMap,
+        std::set<std::string>& subagentIds,
+        std::map<std::string, std::vector<std::string>>* dbWorkspacesByConvId = nullptr);
+    void loadCachedConversationSummaries(
+        const std::filesystem::path& summariesDbPath,
+        std::map<std::string, DbConvSummary>& summariesMap,
+        std::set<std::string>& subagentIds);
 
     std::string createUiSession();
     bool isValidUiSession(const httplib::Request& req) const;
@@ -149,18 +238,59 @@ private:
     std::map<std::string, std::shared_ptr<SseSession>> _sseSessions;
     mutable std::mutex _sessionsMutex;
 
+    struct AntigravityMetadataCache {
+        std::string path;
+        FileStamp stamp;
+        std::set<std::string> subagentIds;
+    };
+
+    struct ConversationSummariesDbCache {
+        std::string path;
+        SqliteFileStamp stamp;
+        std::map<std::string, std::string> summariesMap;
+        std::map<std::string, DbConvSummary> fullSummariesMap;
+        std::set<std::string> subagentIds;
+        std::map<std::string, std::vector<std::string>> workspacesByConvId;
+    };
+
+    mutable std::mutex _metadataCacheMutex;
+    AntigravityMetadataCache _antigravityMetadataCache;
+    std::map<std::string, AntigravityMetadataCache> _antigravityMetadataCacheByPath;
+    ConversationSummariesDbCache _summariesDbCache;
+    std::map<std::string, ConversationSummariesDbCache> _summariesDbCacheByPath;
+
+    std::atomic<uint64_t> _metadataParseCount{0};
+    std::atomic<uint64_t> _summariesDbQueryCount{0};
+    std::atomic<uint64_t> _cursorStoreDbOpenCount{0};
+    std::atomic<uint64_t> _transcriptFullReadCount{0};
+    std::atomic<uint64_t> _transcriptTailReadCount{0};
+
     struct WatchedTranscriptState {
+        bool seeded = false;
+        bool isSubagent = false;
+        bool subagentChecked = false;
+        bool isCachedSubagent = false;
         int64_t lastMtimeTicks = 0;
         uintmax_t lastFileSize = 0;
+        uintmax_t parsedOffset = 0;
+        int maxStepIdx = -1;
+        bool seenFirstValidStep = false;
+        bool seenUserInput = false;
+        std::string firstUserPrompt;
+        std::string prevGenericContent;
+        std::string cachedLastStepJson;
+        std::string cachedTitle;
+        std::string cachedWorkspace;
         int lastNotifiedStepIndex = -1;
+        std::string lastNotifiedEvent;
         int pendingStepIndex = -1;
         std::string pendingEvent;
         std::string pendingSnippet;
         std::chrono::steady_clock::time_point pendingSince{};
-        std::string cachedTitle;
-        std::string cachedWorkspace;
-        bool seeded = false;
-        bool isSubagent = false;
+        int64_t pendingSinceMs = 0;
+        std::string lastTurnCheckDigest;
+        int64_t lastTurnCheckMs = 0;
+        bool lastTurnCheckComplete = true;
     };
     std::mutex _watchedTranscriptsMutex;
     std::map<std::string, WatchedTranscriptState> _watchedTranscripts;

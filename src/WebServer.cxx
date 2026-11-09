@@ -38,6 +38,7 @@
 #include <cctype>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <sqlite3.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -1400,25 +1401,119 @@ static bool readClaudeHookStateJson(const std::string& cid, nlohmann::json& outJ
     return false;
 }
 
+static WebServer::FileStamp computeFileStamp(const fs::path& p) {
+    WebServer::FileStamp st;
+    if (p.empty()) {
+        return st;
+    }
+    struct stat sb;
+    if (::stat(p.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        return st;
+    }
+    st.exists = true;
+    st.mtimeTicks = static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000000000LL +
+                    static_cast<int64_t>(sb.st_mtim.tv_nsec);
+    st.fileSize = static_cast<uintmax_t>(sb.st_size);
+    return st;
+}
+
+static WebServer::SqliteFileStamp computeSqliteFileStamp(const fs::path& dbPath) {
+    WebServer::SqliteFileStamp sst;
+    if (dbPath.empty()) {
+        return sst;
+    }
+    std::string base = dbPath.string();
+    sst.db = computeFileStamp(dbPath);
+    sst.wal = computeFileStamp(fs::path(base + "-wal"));
+    sst.shm = computeFileStamp(fs::path(base + "-shm"));
+    return sst;
+}
+
+static std::vector<fs::path> resolveCursorHookStateDirs(const std::string& cursorRoot) {
+    std::vector<fs::path> dirs;
+    auto addUnique = [&](const fs::path& d) {
+        if (d.empty()) return;
+        if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) {
+            dirs.push_back(d);
+        }
+    };
+    std::string hookDir = getCursorHookStateDir();
+    if (!hookDir.empty()) {
+        addUnique(fs::path(hookDir));
+    }
+    if (!cursorRoot.empty()) {
+        addUnique(fs::path(cursorRoot).parent_path() / "hooks" / "state");
+    }
+    std::string cursorProjects = getCursorProjectsDir();
+    if (!cursorProjects.empty()) {
+        addUnique(fs::path(cursorProjects).parent_path() / "hooks" / "state");
+    }
+    const char* envCli = std::getenv("AIMON_CLI_BRAIN_DIR");
+    const char* envIde = std::getenv("AIMON_IDE_BRAIN_DIR");
+    if ((!envCli || !*envCli) && (!envIde || !*envIde)) {
+        addUnique(fs::path(PathUtils::expandHome("~/.cursor/hooks/state")));
+    }
+    return dirs;
+}
+
+static WebServer::FileStamp computeCursorHookStamp(
+    const std::vector<fs::path>& hookDirs,
+    const std::string& cid,
+    fs::path* outResolvedPath = nullptr) {
+    if (cid.empty() || cid.find("..") != std::string::npos || cid.find('/') != std::string::npos) {
+        return {};
+    }
+    std::string fname = cid + ".json";
+    for (const auto& hd : hookDirs) {
+        fs::path p = hd / fname;
+        WebServer::FileStamp st = computeFileStamp(p);
+        if (st.exists) {
+            if (outResolvedPath) *outResolvedPath = std::move(p);
+            return st;
+        }
+    }
+    if (outResolvedPath) {
+        *outResolvedPath = hookDirs.empty() ? fs::path() : (hookDirs.front() / fname);
+    }
+    return {};
+}
+
+namespace {
+
+struct CachedCursorStoreDb {
+    WebServer::SqliteFileStamp stamp;
+    std::string cid;
+    bool isSubagent = false;
+};
+
+struct CachedCursorConvSubagent {
+    WebServer::FileStamp hookStamp;
+    WebServer::FileStamp jsonlStamp;
+    bool hasSubagentsDir = false;
+    bool isSubagent = false;
+};
+
+static std::mutex s_cursorSubagentCacheMutex;
+static std::unordered_map<std::string, CachedCursorStoreDb> s_cursorStoreDbCache;
+static std::unordered_map<std::string, CachedCursorConvSubagent> s_cursorConvSubagentCache;
+
+} // namespace
+
 static void collectCursorSubagentIdsAndParentMtimes(
     const std::string& cursorRoot,
     std::set<std::string>& outSubagentIds,
-    std::map<std::string, uint64_t>& outParentMaxSubagentTs) {
+    std::map<std::string, uint64_t>& outParentMaxSubagentTs,
+    std::atomic<uint64_t>* storeDbOpenCounter = nullptr) {
     if (cursorRoot.empty()) return;
     std::error_code ec;
     if (!fs::exists(cursorRoot, ec) || !fs::is_directory(cursorRoot, ec)) return;
 
-    auto fileMtimeSec = [](const fs::path& p) -> uint64_t {
-        try {
-            auto ftime = fs::last_write_time(p);
-            auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-                ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now()
-            );
-            auto secs = std::chrono::duration_cast<std::chrono::seconds>(sctp.time_since_epoch()).count();
-            return (secs > 0) ? static_cast<uint64_t>(secs) : 0;
-        } catch (...) {
-            return 0;
-        }
+    const std::vector<fs::path> hookDirs = resolveCursorHookStateDirs(cursorRoot);
+
+    struct ConvDirEntry {
+        std::string cid;
+        fs::path convPath;
+        bool hasSubagentsDir = false;
     };
 
     std::map<std::string, std::string> subToParent;
@@ -1427,49 +1522,77 @@ static void collectCursorSubagentIdsAndParentMtimes(
         fs::path transDir = projEntry.path() / "agent-transcripts";
         std::error_code tEc;
         if (!fs::exists(transDir, tEc) || !fs::is_directory(transDir, tEc)) continue;
+
+        std::vector<ConvDirEntry> convDirs;
         for (const auto& convEntry : fs::directory_iterator(transDir, tEc)) {
             if (tEc || !convEntry.is_directory()) continue;
             std::string parentId = convEntry.path().filename().string();
             if (parentId.empty() || parentId[0] == '.' || parentId == "subagents") continue;
             fs::path subDir = convEntry.path() / "subagents";
             std::error_code sEc;
-            if (fs::exists(subDir, sEc) && fs::is_directory(subDir, sEc)) {
+            bool hasSubDir = fs::exists(subDir, sEc) && fs::is_directory(subDir, sEc);
+            if (hasSubDir) {
                 for (const auto& subFile : fs::directory_iterator(subDir, sEc)) {
                     if (sEc || !subFile.is_regular_file() || subFile.path().extension() != ".jsonl") continue;
                     std::string subId = subFile.path().stem().string();
                     if (subId.empty()) continue;
                     outSubagentIds.insert(subId);
                     subToParent[subId] = parentId;
-                    uint64_t mSec = fileMtimeSec(subFile.path());
+                    WebServer::FileStamp subStamp = computeFileStamp(subFile.path());
+                    uint64_t mSec = subStamp.exists && subStamp.mtimeTicks > 0
+                        ? static_cast<uint64_t>(subStamp.mtimeTicks / 1000000000LL)
+                        : 0;
                     if (mSec > outParentMaxSubagentTs[parentId]) {
                         outParentMaxSubagentTs[parentId] = mSec;
                     }
                 }
             }
+            convDirs.push_back({std::move(parentId), convEntry.path(), hasSubDir});
         }
-        // Second loop over transDir to fold top-level duplicate subagent mtimes into parent and check hook state
-        for (const auto& convEntry : fs::directory_iterator(transDir, tEc)) {
-            if (tEc || !convEntry.is_directory()) continue;
-            std::string cid = convEntry.path().filename().string();
-            if (cid.empty() || cid[0] == '.' || cid == "subagents") continue;
-            fs::path topJsonl = convEntry.path() / (cid + ".jsonl");
+
+        for (const auto& cd : convDirs) {
+            const std::string& cid = cd.cid;
+            bool hasSubagentsDir = cd.hasSubagentsDir;
+            fs::path topJsonl = cd.convPath / (cid + ".jsonl");
+            WebServer::FileStamp jsonlStamp = computeFileStamp(topJsonl);
             auto spIt = subToParent.find(cid);
-            if (spIt != subToParent.end()) {
-                uint64_t topSec = fileMtimeSec(topJsonl);
+            if (spIt != subToParent.end() && jsonlStamp.exists && jsonlStamp.mtimeTicks > 0) {
+                uint64_t topSec = static_cast<uint64_t>(jsonlStamp.mtimeTicks / 1000000000LL);
                 if (topSec > outParentMaxSubagentTs[spIt->second]) {
                     outParentMaxSubagentTs[spIt->second] = topSec;
                 }
             }
+
+            WebServer::FileStamp hookStamp = computeCursorHookStamp(hookDirs, cid);
+            std::string convKey = topJsonl.string();
+
+            bool hit = false;
+            bool cachedIsSubagent = false;
+            {
+                std::lock_guard<std::mutex> cacheLock(s_cursorSubagentCacheMutex);
+                auto it = s_cursorConvSubagentCache.find(convKey);
+                if (it != s_cursorConvSubagentCache.end() &&
+                    it->second.hookStamp == hookStamp &&
+                    it->second.jsonlStamp == jsonlStamp &&
+                    it->second.hasSubagentsDir == hasSubagentsDir) {
+                    hit = true;
+                    cachedIsSubagent = it->second.isSubagent;
+                }
+            }
+            if (hit) {
+                if (cachedIsSubagent) {
+                    outSubagentIds.insert(cid);
+                }
+                continue;
+            }
+
+            bool isSubagent = false;
             nlohmann::json hookJson;
-            std::error_code topEc;
-            bool topExists = fs::exists(topJsonl, topEc) && fs::is_regular_file(topJsonl, topEc);
-            bool hasSubagentsDir = fs::exists(convEntry.path() / "subagents", topEc) &&
-                                   fs::is_directory(convEntry.path() / "subagents", topEc);
-            if (readCursorHookStateJson(cid, hookJson)) {
+            if (hookStamp.exists && readCursorHookStateJson(cid, hookJson)) {
                 if (!hasSubagentsDir &&
                     (hookJson.value("is_subagent", false) || !hookJson.value("parent_session_id", "").empty())) {
-                    outSubagentIds.insert(cid);
-                } else if (topExists && !hasSubagentsDir && hookJson.value("status", "") != "RUNNING") {
+                    isSubagent = true;
+                } else if (jsonlStamp.exists && !hasSubagentsDir && hookJson.value("status", "") != "RUNNING") {
                     int hTurns = hookJson.value("turns", -1);
                     int hStep = hookJson.value("step", 0);
                     if (hTurns == 0 && hStep > 0) {
@@ -1485,10 +1608,19 @@ static void collectCursorSubagentIdsAndParentMtimes(
                             }
                         }
                         if (!hasAssistant) {
-                            outSubagentIds.insert(cid);
+                            isSubagent = true;
                         }
                     }
                 }
+            }
+            {
+                std::lock_guard<std::mutex> cacheLock(s_cursorSubagentCacheMutex);
+                s_cursorConvSubagentCache[convKey] = CachedCursorConvSubagent{
+                    hookStamp, jsonlStamp, hasSubagentsDir, isSubagent
+                };
+            }
+            if (isSubagent) {
+                outSubagentIds.insert(cid);
             }
         }
     }
@@ -1504,25 +1636,43 @@ static void collectCursorSubagentIdsAndParentMtimes(
                 if (uEc || !chatEntry.is_directory()) continue;
                 std::string cid = chatEntry.path().filename().string();
                 fs::path storeDb = chatEntry.path() / "store.db";
-                if (!fs::exists(storeDb, uEc) || !fs::is_regular_file(storeDb, uEc)) continue;
+                WebServer::SqliteFileStamp dbStamp = computeSqliteFileStamp(storeDb);
+                if (!dbStamp.db.exists) continue;
+
+                std::string storeKey = storeDb.string();
+                bool hit = false;
+                bool cachedIsSubagent = false;
+                {
+                    std::lock_guard<std::mutex> cacheLock(s_cursorSubagentCacheMutex);
+                    auto it = s_cursorStoreDbCache.find(storeKey);
+                    if (it != s_cursorStoreDbCache.end() && it->second.stamp == dbStamp) {
+                        hit = true;
+                        cachedIsSubagent = it->second.isSubagent;
+                    }
+                }
+                if (hit) {
+                    if (cachedIsSubagent) {
+                        outSubagentIds.insert(cid);
+                    }
+                    continue;
+                }
+
+                bool isSubagent = false;
+                if (storeDbOpenCounter) {
+                    storeDbOpenCounter->fetch_add(1, std::memory_order_relaxed);
+                }
                 sqlite3* db = nullptr;
-                if (sqlite3_open_v2(storeDb.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && db) {
+                if (sqlite3_open_v2(storeDb.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) == SQLITE_OK && db) {
                     sqlite3_busy_timeout(db, 100);
                     sqlite3_stmt* stmt = nullptr;
                     if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='0'", -1, &stmt, nullptr) == SQLITE_OK && stmt) {
                         if (sqlite3_step(stmt) == SQLITE_ROW) {
                             const char* hexVal = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
                             if (hexVal && *hexVal) {
-                                std::string hexStr(hexVal);
-                                std::string decoded;
-                                decoded.reserve(hexStr.size() / 2);
-                                for (size_t i = 0; i + 1 < hexStr.size(); i += 2) {
-                                    char byte = static_cast<char>(std::strtol(hexStr.substr(i, 2).c_str(), nullptr, 16));
-                                    decoded.push_back(byte);
-                                }
+                                std::string decoded = decodeHexToString(std::string(hexVal));
                                 if (decoded.find("\"subagentInfo\"") != std::string::npos ||
                                     decoded.find("\"parentAgentId\"") != std::string::npos) {
-                                    outSubagentIds.insert(cid);
+                                    isSubagent = true;
                                 }
                             }
                         }
@@ -1531,6 +1681,14 @@ static void collectCursorSubagentIdsAndParentMtimes(
                     sqlite3_close(db);
                 } else if (db) {
                     sqlite3_close(db);
+                }
+                dbStamp = computeSqliteFileStamp(storeDb);
+                {
+                    std::lock_guard<std::mutex> cacheLock(s_cursorSubagentCacheMutex);
+                    s_cursorStoreDbCache[storeKey] = CachedCursorStoreDb{dbStamp, cid, isSubagent};
+                }
+                if (isSubagent) {
+                    outSubagentIds.insert(cid);
                 }
             }
         }
@@ -2175,7 +2333,8 @@ static NormalizedProviderTranscript parseProviderTranscriptJsonl(
     const std::string& providerSource,
     int sinceIndex = -1,
     const std::string& projectSlug = "",
-    bool summaryOnly = false) {
+    bool summaryOnly = false,
+    bool skipLiveProcessDiscovery = false) {
     NormalizedProviderTranscript out;
     inferWorkspaceFromProjectSlug(projectSlug, out.workspacePath, out.workspaceShort);
     std::string hookFirstPrompt;
@@ -3200,7 +3359,7 @@ static NormalizedProviderTranscript parseProviderTranscriptJsonl(
             });
             for (const auto& subInfo : activeSubs) {
                 NormalizedProviderTranscript subParsed = parseProviderTranscriptJsonl(
-                    subInfo.path, providerSource, -1, projectSlug, false);
+                    subInfo.path, providerSource, -1, projectSlug, false, skipLiveProcessDiscovery);
                 if (parentFileExists ? (subParsed.steps.size() < 2) : subParsed.steps.empty()) {
                     continue;
                 }
@@ -3422,7 +3581,7 @@ static NormalizedProviderTranscript parseProviderTranscriptJsonl(
          !out.lastStepObj["askQuestion"].value("answered", true))) {
         out.status = "WAITING";
     }
-    if (filePath.parent_path().filename() != "subagents") {
+    if (!skipLiveProcessDiscovery && filePath.parent_path().filename() != "subagents") {
         std::string cid = filePath.stem().string();
         if (providerSource == "cursor" || providerSource == "claude") {
             LiveProviderSessionInfo liveInfo = discoverLiveProviderSession(
@@ -6957,20 +7116,6 @@ void WebServer::setupRoutes() {
         bool includeSubagents = (req.has_param("include_subagents") &&
                                  req.get_param_value("include_subagents") == "true");
 
-        struct DbConvSummary {
-            std::string id;
-            std::string title;
-            std::string preview;
-            int stepCount = 0;
-            uint64_t lastModifiedSec = 0;
-            std::string workspacePath;
-            std::string workspaceShort;
-            std::string status;
-            std::string parentConversationId;
-            int nestingDepth = 0;
-            std::string agentName;
-        };
-
         std::map<std::string, DbConvSummary> summariesMap;
         std::set<std::string> subagentIds;
         std::map<std::string, uint64_t> cursorParentMaxSubagentTs;
@@ -6982,98 +7127,10 @@ void WebServer::setupRoutes() {
 
         fs::path cliRootDir = fs::path(getCliBrainDir()).parent_path();
         fs::path summariesDbPath = cliRootDir / "conversation_summaries.db";
-        if (fs::exists(summariesDbPath)) {
-            sqlite3* db = nullptr;
-            if (sqlite3_open_v2(summariesDbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && db) {
-                sqlite3_busy_timeout(db, 300);
-                sqlite3_stmt* stmt = nullptr;
-                const char* sqlWithAgent =
-                    "SELECT conversation_id, title, preview, step_count, "
-                    "CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER), "
-                    "workspace_uris, status, parent_conversation_id, nesting_depth, agent_name "
-                    "FROM conversation_summaries";
-                const char* sqlFallback =
-                    "SELECT conversation_id, title, preview, step_count, "
-                    "CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER), "
-                    "workspace_uris, status, parent_conversation_id, nesting_depth "
-                    "FROM conversation_summaries";
-                if (sqlite3_prepare_v2(db, sqlWithAgent, -1, &stmt, nullptr) != SQLITE_OK) {
-                    if (stmt) {
-                        sqlite3_finalize(stmt);
-                        stmt = nullptr;
-                    }
-                    sqlite3_prepare_v2(db, sqlFallback, -1, &stmt, nullptr);
-                }
-                if (stmt) {
-                    int colCount = sqlite3_column_count(stmt);
-                    while (sqlite3_step(stmt) == SQLITE_ROW) {
-                        const char* cId = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-                        if (!cId || !*cId) continue;
-                        DbConvSummary ds;
-                        ds.id = cId;
-                        const char* cTitle = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-                        if (cTitle) ds.title = cTitle;
-                        const char* cPrev = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-                        if (cPrev) ds.preview = cPrev;
-                        ds.stepCount = sqlite3_column_int(stmt, 3);
-                        int64_t mSec = sqlite3_column_int64(stmt, 4);
-                        if (mSec > 0) ds.lastModifiedSec = static_cast<uint64_t>(mSec);
-                        const char* cWs = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5));
-                        if (cWs && *cWs) {
-                            auto wj = nlohmann::json::parse(cWs, nullptr, false);
-                            if (!wj.is_discarded() && wj.is_array() && !wj.empty() && wj[0].is_string()) {
-                                std::string uri = wj[0].get<std::string>();
-                                if (uri.rfind("file://", 0) == 0) {
-                                    uri = uri.substr(7);
-                                }
-                                ds.workspacePath = uri;
-                                ds.workspaceShort = fs::path(uri).filename().string();
-                            }
-                        }
-                        const char* cSt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6));
-                        if (cSt) ds.status = cSt;
-                        const char* cPar = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 7));
-                        if (cPar) ds.parentConversationId = cPar;
-                        ds.nestingDepth = sqlite3_column_int(stmt, 8);
-                        if (colCount >= 10) {
-                            const char* cAg = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9));
-                            if (cAg) ds.agentName = cAg;
-                        }
-
-                        if (ds.nestingDepth > 0 || !ds.parentConversationId.empty() || !ds.agentName.empty() ||
-                            isAutomatedOctiBotSession(ds.workspacePath, ds.preview)) {
-                            subagentIds.insert(ds.id);
-                        }
-                        if (ds.stepCount <= 0 && ds.title.empty() && ds.preview.empty()) {
-                            continue;
-                        }
-                        summariesMap[ds.id] = std::move(ds);
-                    }
-                    sqlite3_finalize(stmt);
-                }
-                sqlite3_close(db);
-            } else if (db) {
-                sqlite3_close(db);
-            }
-        }
+        this->loadCachedConversationSummaries(summariesDbPath, summariesMap, subagentIds);
 
         fs::path metaCachePath = cliRootDir / "cache" / "conversation_metadata.json";
-        if (fs::exists(metaCachePath)) {
-            try {
-                std::ifstream mf(metaCachePath);
-                auto mj = nlohmann::json::parse(mf, nullptr, false);
-                if (!mj.is_discarded() && mj.is_object() &&
-                    mj.contains("conversations") && mj["conversations"].is_object()) {
-                    for (auto it = mj["conversations"].begin(); it != mj["conversations"].end(); ++it) {
-                        if (it.value().is_object() &&
-                            (it.value().value("is_internal", false) ||
-                             !it.value().value("parent_conversation_id", "").empty())) {
-                            subagentIds.insert(it.key());
-                        }
-                    }
-                }
-            } catch (...) {}
-        }
+        this->loadCachedAntigravityMetadata(metaCachePath, subagentIds);
 
         std::map<std::string, AgyProcessInfo> runningAgyByConvId;
         const char* envCliBrainOverride = std::getenv("AIMON_CLI_BRAIN_DIR");
@@ -7318,7 +7375,8 @@ void WebServer::setupRoutes() {
         // Scan Cursor sessions (~/.cursor/projects/<project-slug>/agent-transcripts/<uuid>/<uuid>.jsonl)
         {
             std::string cursorRoot = getCursorProjectsDir();
-            collectCursorSubagentIdsAndParentMtimes(cursorRoot, subagentIds, cursorParentMaxSubagentTs);
+            collectCursorSubagentIdsAndParentMtimes(
+                cursorRoot, subagentIds, cursorParentMaxSubagentTs, &this->_cursorStoreDbOpenCount);
             std::error_code ec;
             if (!cursorRoot.empty() && fs::exists(cursorRoot, ec) && fs::is_directory(cursorRoot, ec)) {
                 for (const auto& projEntry : fs::directory_iterator(cursorRoot, ec)) {
@@ -11540,6 +11598,47 @@ void WebServer::setupRoutes() {
     });
 }
 
+namespace {
+
+thread_local bool t_inBackgroundNotificationThread = false;
+
+struct BgBrainWatchItem {
+    std::string cid;
+    std::string source;
+    fs::path entryPath;
+    fs::path transcriptPath;
+};
+
+struct BgProviderWatchItem {
+    std::string cid;
+    std::string source;
+    std::string projectSlug;
+    fs::path transcriptPath;
+};
+
+struct BgNotificationScanCache {
+    uint64_t tickCount = 0;
+    int64_t cliDirMtime = -1;
+    int64_t ideDirMtime = -1;
+    std::vector<BgBrainWatchItem> brainItems;
+    std::vector<BgProviderWatchItem> providerItems;
+};
+
+static std::mutex s_bgScanCacheMutex;
+static std::unordered_map<const WebServer*, BgNotificationScanCache> s_bgScanCacheByServer;
+
+static int64_t computeDirMtimeTicks(const std::string& p) {
+    if (p.empty()) return -1;
+    struct stat sb;
+    if (::stat(p.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+        return -1;
+    }
+    return static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000000000LL +
+           static_cast<int64_t>(sb.st_mtim.tv_nsec);
+}
+
+} // namespace
+
 bool WebServer::start(bool async) {
     if (_running) return true;
 
@@ -11555,6 +11654,7 @@ bool WebServer::start(bool async) {
     scanTranscriptsForNotifications(true);
 
     _notificationThread = std::make_unique<std::thread>([this]() {
+        t_inBackgroundNotificationThread = true;
         while (_running) {
             std::unique_lock<std::mutex> lk(_notificationStopMutex);
             _notificationStopCv.wait_for(lk, std::chrono::milliseconds(500), [this]() {
@@ -11637,6 +11737,241 @@ void WebServer::broadcastSseNotification(const std::string& jsonRpcNotification)
     }
 }
 
+void WebServer::loadCachedAntigravityMetadata(
+    const std::filesystem::path& metaCachePath,
+    std::set<std::string>& subagentIds) {
+    if (metaCachePath.empty()) {
+        return;
+    }
+    std::string pathKey = metaCachePath.string();
+    FileStamp stamp = computeFileStamp(metaCachePath);
+
+    std::lock_guard<std::mutex> lock(_metadataCacheMutex);
+    auto it = _antigravityMetadataCacheByPath.find(pathKey);
+    if (it != _antigravityMetadataCacheByPath.end() && it->second.stamp == stamp) {
+        subagentIds.insert(it->second.subagentIds.begin(), it->second.subagentIds.end());
+        return;
+    }
+
+    AntigravityMetadataCache entry;
+    entry.path = pathKey;
+    entry.stamp = stamp;
+    if (stamp.exists) {
+        try {
+            std::ifstream mf(metaCachePath);
+            if (mf.is_open()) {
+                _metadataParseCount.fetch_add(1, std::memory_order_relaxed);
+                auto mj = nlohmann::json::parse(mf, nullptr, false);
+                if (!mj.is_discarded() && mj.is_object() &&
+                    mj.contains("conversations") && mj["conversations"].is_object()) {
+                    for (auto cIt = mj["conversations"].begin(); cIt != mj["conversations"].end(); ++cIt) {
+                        if (cIt.value().is_object() &&
+                            (cIt.value().value("is_internal", false) ||
+                             !cIt.value().value("parent_conversation_id", "").empty())) {
+                            entry.subagentIds.insert(cIt.key());
+                        }
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+
+    subagentIds.insert(entry.subagentIds.begin(), entry.subagentIds.end());
+    _antigravityMetadataCache = entry;
+    _antigravityMetadataCacheByPath[pathKey] = std::move(entry);
+}
+
+void WebServer::loadCachedConversationSummaries(
+    const std::filesystem::path& summariesDbPath,
+    std::map<std::string, std::string>& summariesMap,
+    std::set<std::string>& subagentIds,
+    std::map<std::string, std::vector<std::string>>* dbWorkspacesByConvId) {
+    if (summariesDbPath.empty()) {
+        return;
+    }
+    std::string pathKey = summariesDbPath.string();
+    SqliteFileStamp stamp = computeSqliteFileStamp(summariesDbPath);
+    {
+        std::lock_guard<std::mutex> lock(_metadataCacheMutex);
+        auto it = _summariesDbCacheByPath.find(pathKey);
+        if (it != _summariesDbCacheByPath.end() && it->second.stamp == stamp) {
+            for (const auto& kv : it->second.summariesMap) {
+                summariesMap[kv.first] = kv.second;
+            }
+            subagentIds.insert(it->second.subagentIds.begin(), it->second.subagentIds.end());
+            if (dbWorkspacesByConvId) {
+                for (const auto& kv : it->second.workspacesByConvId) {
+                    (*dbWorkspacesByConvId)[kv.first] = kv.second;
+                }
+            }
+            return;
+        }
+    }
+
+    std::map<std::string, DbConvSummary> fullSummaries;
+    loadCachedConversationSummaries(summariesDbPath, fullSummaries, subagentIds);
+
+    std::lock_guard<std::mutex> lock(_metadataCacheMutex);
+    auto it = _summariesDbCacheByPath.find(pathKey);
+    if (it == _summariesDbCacheByPath.end()) {
+        return;
+    }
+    for (const auto& kv : it->second.summariesMap) {
+        summariesMap[kv.first] = kv.second;
+    }
+    if (dbWorkspacesByConvId) {
+        for (const auto& kv : it->second.workspacesByConvId) {
+            (*dbWorkspacesByConvId)[kv.first] = kv.second;
+        }
+    }
+}
+
+void WebServer::loadCachedConversationSummaries(
+    const std::filesystem::path& summariesDbPath,
+    std::map<std::string, DbConvSummary>& summariesMap,
+    std::set<std::string>& subagentIds) {
+    if (summariesDbPath.empty()) {
+        return;
+    }
+    std::string pathKey = summariesDbPath.string();
+    SqliteFileStamp stamp = computeSqliteFileStamp(summariesDbPath);
+
+    std::lock_guard<std::mutex> lock(_metadataCacheMutex);
+    auto it = _summariesDbCacheByPath.find(pathKey);
+    if (it != _summariesDbCacheByPath.end() && it->second.stamp == stamp) {
+        for (const auto& kv : it->second.fullSummariesMap) {
+            summariesMap[kv.first] = kv.second;
+        }
+        subagentIds.insert(it->second.subagentIds.begin(), it->second.subagentIds.end());
+        return;
+    }
+
+    ConversationSummariesDbCache entry;
+    entry.path = pathKey;
+    entry.stamp = stamp;
+    if (stamp.db.exists) {
+        sqlite3* db = nullptr;
+        if (sqlite3_open_v2(pathKey.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) == SQLITE_OK && db) {
+            _summariesDbQueryCount.fetch_add(1, std::memory_order_relaxed);
+            sqlite3_busy_timeout(db, 300);
+            sqlite3_exec(db, "PRAGMA query_only = ON;", nullptr, nullptr, nullptr);
+            sqlite3_stmt* stmt = nullptr;
+            bool isMinimalQuery = false;
+            const char* sqlWithAgent =
+                "SELECT conversation_id, title, preview, step_count, "
+                "CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER), "
+                "workspace_uris, status, parent_conversation_id, nesting_depth, agent_name "
+                "FROM conversation_summaries";
+            const char* sqlFallback =
+                "SELECT conversation_id, title, preview, step_count, "
+                "CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER), "
+                "workspace_uris, status, parent_conversation_id, nesting_depth "
+                "FROM conversation_summaries";
+            const char* sqlMinimal =
+                "SELECT conversation_id, preview, workspace_uris, parent_conversation_id, nesting_depth "
+                "FROM conversation_summaries";
+            if (sqlite3_prepare_v2(db, sqlWithAgent, -1, &stmt, nullptr) != SQLITE_OK) {
+                if (stmt) {
+                    sqlite3_finalize(stmt);
+                    stmt = nullptr;
+                }
+                if (sqlite3_prepare_v2(db, sqlFallback, -1, &stmt, nullptr) != SQLITE_OK) {
+                    if (stmt) {
+                        sqlite3_finalize(stmt);
+                        stmt = nullptr;
+                    }
+                    if (sqlite3_prepare_v2(db, sqlMinimal, -1, &stmt, nullptr) == SQLITE_OK) {
+                        isMinimalQuery = true;
+                    }
+                }
+            }
+            if (stmt) {
+                int colCount = sqlite3_column_count(stmt);
+                while (sqlite3_step(stmt) == SQLITE_ROW) {
+                    const char* cId = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+                    if (!cId || !*cId) continue;
+                    DbConvSummary ds;
+                    ds.id = cId;
+                    std::vector<std::string> wsList;
+                    auto parseWorkspaces = [&](const char* cWs) {
+                        if (!cWs || !*cWs) return;
+                        auto wj = nlohmann::json::parse(cWs, nullptr, false);
+                        if (!wj.is_discarded() && wj.is_array()) {
+                            for (const auto& item : wj) {
+                                if (!item.is_string()) continue;
+                                std::string uri = item.get<std::string>();
+                                if (uri.rfind("file://", 0) == 0) {
+                                    uri = uri.substr(7);
+                                }
+                                if (!uri.empty()) {
+                                    wsList.push_back(uri);
+                                }
+                            }
+                            if (!wsList.empty()) {
+                                ds.workspacePath = wsList.front();
+                                ds.workspaceShort = fs::path(ds.workspacePath).filename().string();
+                            }
+                        }
+                    };
+
+                    if (isMinimalQuery) {
+                        const char* cPrev = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+                        if (cPrev) ds.preview = cPrev;
+                        parseWorkspaces(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2)));
+                        const char* cPar = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+                        if (cPar) ds.parentConversationId = cPar;
+                        ds.nestingDepth = sqlite3_column_int(stmt, 4);
+                        ds.stepCount = 1;
+                    } else {
+                        const char* cTitle = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+                        if (cTitle) ds.title = cTitle;
+                        const char* cPrev = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+                        if (cPrev) ds.preview = cPrev;
+                        ds.stepCount = sqlite3_column_int(stmt, 3);
+                        int64_t mSec = sqlite3_column_int64(stmt, 4);
+                        if (mSec > 0) ds.lastModifiedSec = static_cast<uint64_t>(mSec);
+                        parseWorkspaces(reinterpret_cast<const char*>(sqlite3_column_text(stmt, 5)));
+                        const char* cSt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 6));
+                        if (cSt) ds.status = cSt;
+                        const char* cPar = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 7));
+                        if (cPar) ds.parentConversationId = cPar;
+                        ds.nestingDepth = sqlite3_column_int(stmt, 8);
+                        if (colCount >= 10) {
+                            const char* cAg = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 9));
+                            if (cAg) ds.agentName = cAg;
+                        }
+                    }
+
+                    if (!wsList.empty()) {
+                        entry.workspacesByConvId[ds.id] = std::move(wsList);
+                    }
+                    if (ds.nestingDepth > 0 || !ds.parentConversationId.empty() || !ds.agentName.empty() ||
+                        isAutomatedOctiBotSession(ds.workspacePath, ds.preview)) {
+                        entry.subagentIds.insert(ds.id);
+                    }
+                    entry.summariesMap[ds.id] = !ds.preview.empty() ? ds.preview : ds.title;
+                    if (ds.stepCount <= 0 && ds.title.empty() && ds.preview.empty()) {
+                        continue;
+                    }
+                    entry.fullSummariesMap[ds.id] = std::move(ds);
+                }
+                sqlite3_finalize(stmt);
+            }
+            sqlite3_close(db);
+        } else if (db) {
+            sqlite3_close(db);
+        }
+        entry.stamp = computeSqliteFileStamp(summariesDbPath);
+    }
+
+    for (const auto& kv : entry.fullSummariesMap) {
+        summariesMap[kv.first] = kv.second;
+    }
+    subagentIds.insert(entry.subagentIds.begin(), entry.subagentIds.end());
+    _summariesDbCache = entry;
+    _summariesDbCacheByPath[pathKey] = std::move(entry);
+}
+
 void WebServer::scanTranscriptsForNotifications(bool seedOnly) {
     std::lock_guard<std::mutex> lock(_watchedTranscriptsMutex);
 
@@ -11675,471 +12010,627 @@ void WebServer::scanTranscriptsForNotifications(bool seedOnly) {
 
     MobileGateway& gw = _mobileGateway ? *_mobileGateway : MobileGateway::getInstance();
 
+    auto pushNotification = [&](const std::string& convId,
+                                const std::string& title,
+                                const std::string& eventName,
+                                const std::string& snippet,
+                                const std::string& workspace,
+                                int stepIndex,
+                                const std::string& sourceTag) {
+        AgentSessionEvent ev;
+        ev.event = eventName;
+        ev.conversationId = convId;
+        ev.source = sourceTag;
+        ev.title = title.empty()
+            ? ("Session " + convId.substr(0, std::min<size_t>(convId.size(), 8)))
+            : title;
+        ev.workspace = workspace;
+        ev.snippet = snippet;
+        ev.stepIndex = stepIndex;
+        ev.timestamp = static_cast<int64_t>(time(nullptr));
+        gw.broadcastAgentSessionEvent(ev);
+    };
+
+    auto clearPendingState = [](WatchedTranscriptState& st) {
+        st.pendingStepIndex = -1;
+        st.pendingEvent.clear();
+        st.pendingSnippet.clear();
+        st.pendingSinceMs = 0;
+    };
+
+    const bool isBgTick = (!seedOnly && t_inBackgroundNotificationThread);
+    const int64_t nowEpochSec = static_cast<int64_t>(std::time(nullptr));
+
+    bool fullDiscovery = true;
+    std::vector<BgBrainWatchItem> brainItems;
+    std::vector<BgProviderWatchItem> cachedProviderItems;
+    if (isBgTick) {
+        int64_t cliDirMtime = computeDirMtimeTicks(cliBrain);
+        int64_t ideDirMtime = computeDirMtimeTicks(ideBrain);
+        std::lock_guard<std::mutex> bgLock(s_bgScanCacheMutex);
+        BgNotificationScanCache& bgCache = s_bgScanCacheByServer[this];
+        fullDiscovery = (bgCache.tickCount % 10 == 0) ||
+                        (cliDirMtime != bgCache.cliDirMtime) ||
+                        (ideDirMtime != bgCache.ideDirMtime);
+        ++bgCache.tickCount;
+        if (fullDiscovery) {
+            bgCache.cliDirMtime = cliDirMtime;
+            bgCache.ideDirMtime = ideDirMtime;
+        } else {
+            brainItems = bgCache.brainItems;
+            cachedProviderItems = bgCache.providerItems;
+        }
+    }
+
     std::set<std::string> knownSubagentIds;
     std::map<std::string, std::string> dbWorkspacesByConvId;
-    for (const std::string& rPath : {cliBrain, ideBrain}) {
-        if (rPath.empty()) continue;
-        fs::path metaCachePath = fs::path(rPath).parent_path() / "cache" / "conversation_metadata.json";
-        std::error_code mEc;
-        if (fs::exists(metaCachePath, mEc) && !mEc) {
-            try {
-                std::ifstream mf(metaCachePath);
-                auto mj = nlohmann::json::parse(mf, nullptr, false);
-                if (!mj.is_discarded() && mj.is_object() &&
-                    mj.contains("conversations") && mj["conversations"].is_object()) {
-                    for (auto it = mj["conversations"].begin(); it != mj["conversations"].end(); ++it) {
-                        if (it.value().is_object() &&
-                            (it.value().value("is_internal", false) ||
-                             !it.value().value("parent_conversation_id", "").empty())) {
-                            knownSubagentIds.insert(it.key());
-                        }
-                    }
-                }
-            } catch (...) {}
-        }
+    bool brainMetadataLoaded = false;
+    auto ensureBrainMetadataLoaded = [&]() {
+        if (brainMetadataLoaded) return;
+        brainMetadataLoaded = true;
+        for (const std::string& rPath : {cliBrain, ideBrain}) {
+            if (rPath.empty()) continue;
+            fs::path metaCachePath = fs::path(rPath).parent_path() / "cache" / "conversation_metadata.json";
+            loadCachedAntigravityMetadata(metaCachePath, knownSubagentIds);
 
-        fs::path sumDbPath = fs::path(rPath).parent_path() / "conversation_summaries.db";
-        if (!fs::exists(sumDbPath, mEc) || mEc) {
-            sumDbPath = fs::path(rPath) / "conversation_summaries.db";
-        }
-        if (fs::exists(sumDbPath, mEc) && !mEc) {
-            sqlite3* db = nullptr;
-            if (sqlite3_open_v2(sumDbPath.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK && db) {
-                sqlite3_busy_timeout(db, 200);
-                sqlite3_stmt* stmt = nullptr;
-                const char* sql =
-                    "SELECT conversation_id, preview, workspace_uris, parent_conversation_id, nesting_depth "
-                    "FROM conversation_summaries";
-                if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK && stmt) {
-                    while (sqlite3_step(stmt) == SQLITE_ROW) {
-                        const char* cId = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-                        if (!cId || !*cId) continue;
-                        std::string cidStr(cId);
-                        const char* cPrev = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-                        std::string prevStr = cPrev ? std::string(cPrev) : "";
-                        const char* cWs = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
-                        std::string wsPath;
-                        if (cWs && *cWs) {
-                            auto wj = nlohmann::json::parse(cWs, nullptr, false);
-                            if (!wj.is_discarded() && wj.is_array() && !wj.empty() && wj[0].is_string()) {
-                                wsPath = wj[0].get<std::string>();
-                                if (wsPath.rfind("file://", 0) == 0) {
-                                    wsPath = wsPath.substr(7);
-                                }
-                            }
-                        }
-                        if (!wsPath.empty()) {
-                            dbWorkspacesByConvId[cidStr] = wsPath;
-                        }
-                        const char* cPar = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-                        std::string parStr = cPar ? std::string(cPar) : "";
-                        int nDepth = sqlite3_column_int(stmt, 4);
-                        if (nDepth > 0 || !parStr.empty() || isAutomatedOctiBotSession(wsPath, prevStr)) {
-                            knownSubagentIds.insert(cidStr);
+            fs::path sumDbPath = fs::path(rPath).parent_path() / "conversation_summaries.db";
+            if (!computeFileStamp(sumDbPath).exists) {
+                sumDbPath = fs::path(rPath) / "conversation_summaries.db";
+            }
+            std::string sumKey = sumDbPath.string();
+            SqliteFileStamp sumStamp = computeSqliteFileStamp(sumDbPath);
+            bool cacheHit = false;
+            {
+                std::lock_guard<std::mutex> cacheLock(_metadataCacheMutex);
+                auto it = _summariesDbCacheByPath.find(sumKey);
+                if (it != _summariesDbCacheByPath.end() && it->second.stamp == sumStamp) {
+                    cacheHit = true;
+                    knownSubagentIds.insert(it->second.subagentIds.begin(), it->second.subagentIds.end());
+                    for (const auto& wsKv : it->second.workspacesByConvId) {
+                        if (!wsKv.second.empty() && !wsKv.second.front().empty()) {
+                            dbWorkspacesByConvId[wsKv.first] = wsKv.second.front();
                         }
                     }
-                    sqlite3_finalize(stmt);
                 }
-                sqlite3_close(db);
-            } else if (db) {
-                sqlite3_close(db);
+            }
+            if (!cacheHit) {
+                std::map<std::string, DbConvSummary> dummyFull;
+                loadCachedConversationSummaries(sumDbPath, dummyFull, knownSubagentIds);
+                std::lock_guard<std::mutex> cacheLock(_metadataCacheMutex);
+                auto it = _summariesDbCacheByPath.find(sumKey);
+                if (it != _summariesDbCacheByPath.end()) {
+                    for (const auto& wsKv : it->second.workspacesByConvId) {
+                        if (!wsKv.second.empty() && !wsKv.second.front().empty()) {
+                            dbWorkspacesByConvId[wsKv.first] = wsKv.second.front();
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (!isBgTick) {
+        ensureBrainMetadataLoaded();
+    }
+
+    if (fullDiscovery) {
+        std::vector<std::pair<std::string, std::string>> roots = {
+            {"cli", cliBrain},
+            {"ide", ideBrain}
+        };
+        for (const auto& rootPair : roots) {
+            const std::string& source = rootPair.first;
+            const std::string& rootPath = rootPair.second;
+            if (rootPath.empty()) continue;
+
+            std::error_code dirEc;
+            if (!fs::exists(rootPath, dirEc) || !fs::is_directory(rootPath, dirEc)) {
+                continue;
+            }
+            for (const auto& entry : fs::directory_iterator(rootPath, dirEc)) {
+                if (dirEc || !entry.is_directory()) continue;
+                std::string cid = entry.path().filename().string();
+                if (cid.empty() || cid[0] == '.') continue;
+                fs::path tPath = entry.path() / ".system_generated" / "logs" / "transcript.jsonl";
+                brainItems.push_back({std::move(cid), source, entry.path(), std::move(tPath)});
             }
         }
     }
 
-    std::vector<std::pair<std::string, std::string>> roots = {
-        {"cli", cliBrain},
-        {"ide", ideBrain}
-    };
+    std::vector<BgBrainWatchItem> nextWarmBrainItems;
+    for (const auto& bItem : brainItems) {
+        const std::string& cid = bItem.cid;
+        const std::string& source = bItem.source;
+        const fs::path& entryPath = bItem.entryPath;
+        const fs::path& tPath = bItem.transcriptPath;
 
-    for (const auto& rootPair : roots) {
-        const std::string& source = rootPair.first;
-        const std::string& rootPath = rootPair.second;
-        if (rootPath.empty()) continue;
+        FileStamp tStamp = computeFileStamp(tPath);
+        if (!tStamp.exists) continue;
 
-        std::error_code dirEc;
-        if (!fs::exists(rootPath, dirEc) || !fs::is_directory(rootPath, dirEc)) {
+        int64_t mtimeTicks = tStamp.mtimeTicks;
+        uintmax_t fsize = tStamp.fileSize;
+        int64_t ageSec = nowEpochSec - (mtimeTicks / 1000000000LL);
+        bool alreadyTracked = (_watchedTranscripts.find(cid) != _watchedTranscripts.end());
+        if (ageSec > 900 && !alreadyTracked) {
             continue;
         }
-
-        for (const auto& entry : fs::directory_iterator(rootPath, dirEc)) {
-            if (dirEc || !entry.is_directory()) continue;
-            std::string cid = entry.path().filename().string();
-            if (cid.empty() || cid[0] == '.') continue;
-
-            fs::path tPath = entry.path() / ".system_generated" / "logs" / "transcript.jsonl";
-            std::error_code fEc;
-            if (!fs::exists(tPath, fEc) || fEc) continue;
-
-            auto mtime = fs::last_write_time(tPath, fEc);
-            if (fEc) continue;
-            auto fsize = fs::file_size(tPath, fEc);
-            if (fEc) continue;
-
-            auto ageSec = std::chrono::duration_cast<std::chrono::seconds>(
-                fs::file_time_type::clock::now() - mtime).count();
-            bool alreadyTracked = (_watchedTranscripts.find(cid) != _watchedTranscripts.end());
-            if (ageSec > 900 && !alreadyTracked) {
-                continue;
-            }
-
-            int64_t mtimeTicks = mtime.time_since_epoch().count();
-            WatchedTranscriptState& st = _watchedTranscripts[cid];
-            if (st.isSubagent) {
-                continue;
-            }
-            if (knownSubagentIds.count(cid) > 0) {
+        WatchedTranscriptState& st = _watchedTranscripts[cid];
+        if (st.isSubagent || st.isCachedSubagent) {
+            continue;
+        }
+        if (!st.subagentChecked || st.cachedWorkspace.empty()) {
+            ensureBrainMetadataLoaded();
+        }
+        if (knownSubagentIds.count(cid) > 0) {
+            st.isSubagent = true;
+            st.isCachedSubagent = true;
+            st.subagentChecked = true;
+            continue;
+        }
+        if (st.subagentChecked) {
+            if (st.isCachedSubagent) {
                 st.isSubagent = true;
                 continue;
             }
-            fs::path perConvMetaPath = entry.path() / "cache" / "conversation_metadata.json";
-            if (fs::exists(perConvMetaPath, fEc) && !fEc) {
+        } else {
+            fs::path perConvMetaPath = entryPath / "cache" / "conversation_metadata.json";
+            if (computeFileStamp(perConvMetaPath).exists) {
+                bool isSub = false;
                 try {
                     std::ifstream pmf(perConvMetaPath);
                     auto pmj = nlohmann::json::parse(pmf, nullptr, false);
                     if (!pmj.is_discarded() && pmj.is_object() &&
                         (pmj.value("is_internal", false) ||
                          !pmj.value("parent_conversation_id", "").empty())) {
-                        st.isSubagent = true;
-                        continue;
+                        isSub = true;
                     }
                 } catch (...) {}
-            }
-
-            if (!seedOnly && st.seeded &&
-                mtimeTicks == st.lastMtimeTicks &&
-                fsize == st.lastFileSize &&
-                st.pendingStepIndex < 0) {
-                continue;
-            }
-
-            st.lastMtimeTicks = mtimeTicks;
-            st.lastFileSize = fsize;
-            st.seeded = true;
-
-            if (st.cachedTitle.empty()) {
-                fs::path taskMdPath = entry.path() / "task.md";
-                if (fs::exists(taskMdPath, fEc)) {
-                    std::ifstream tf(taskMdPath);
-                    std::string tLine;
-                    while (std::getline(tf, tLine)) {
-                        std::string trimmed = trimText(tLine);
-                        if (!trimmed.empty() && trimmed[0] == '#') {
-                            size_t hPos = trimmed.find_first_not_of("# \t");
-                            if (hPos != std::string::npos) {
-                                st.cachedTitle = trimmed.substr(hPos, 80);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (st.cachedWorkspace.empty()) {
-                auto wsIt = dbWorkspacesByConvId.find(cid);
-                if (wsIt != dbWorkspacesByConvId.end()) {
-                    st.cachedWorkspace = wsIt->second;
-                }
-            }
-
-            std::ifstream in(tPath);
-            if (!in.is_open()) continue;
-
-            int maxStepIdx = -1;
-            nlohmann::json lastStepObj;
-            std::string prevGenericContent;
-            std::string firstUserPrompt;
-            std::string line;
-            bool seenFirstValidStep = false;
-            bool seenUserInput = false;
-            while (std::getline(in, line)) {
-                if (line.empty()) continue;
-                auto j = nlohmann::json::parse(line, nullptr, false);
-                if (j.is_discarded() || !j.is_object()) continue;
-
-                int sIdx = j.value("step_index", j.value("index", -1));
-                if (sIdx > maxStepIdx) {
-                    maxStepIdx = sIdx;
-                }
-                std::string sType = j.value("type", "");
-                if (!seenFirstValidStep) {
-                    seenFirstValidStep = true;
-                    if (sType == "SYSTEM_MESSAGE" || j.value("source", "") == "SYSTEM") {
-                        st.isSubagent = true;
-                        break;
-                    }
-                }
-                if (st.cachedWorkspace.empty()) {
-                    std::string rawContent = j.value("content", "");
-                    auto cwdPos = rawContent.find("Command Working Directory: ");
-                    if (cwdPos != std::string::npos) {
-                        size_t start = cwdPos + 27;
-                        size_t end = rawContent.find_first_of("\r\n\"", start);
-                        st.cachedWorkspace = trimText(
-                            (end == std::string::npos) ? rawContent.substr(start)
-                                                       : rawContent.substr(start, end - start));
-                    }
-                }
-                if (sType == "USER_INPUT") {
-                    seenUserInput = true;
-                    if (firstUserPrompt.empty()) {
-                        firstUserPrompt = stripUserTags(j.value("content", ""));
-                    }
-                }
-                if (st.cachedTitle.empty() && sType == "USER_INPUT") {
-                    std::string uText = stripUserTags(j.value("content", ""));
-                    if (!uText.empty()) {
-                        auto nlPos = uText.find('\n');
-                        if (nlPos != std::string::npos) {
-                            uText = uText.substr(0, nlPos);
-                        }
-                        st.cachedTitle = uText.substr(0, std::min<size_t>(uText.size(), 80));
-                    }
-                }
-                if (sType == "GENERIC" || sType == "SYSTEM_MESSAGE") {
-                    prevGenericContent = j.value("content", "");
-                } else if (sType == "USER_INPUT") {
-                    prevGenericContent.clear();
-                }
-                lastStepObj = std::move(j);
-            }
-
-            if (isAutomatedOctiBotSession(st.cachedWorkspace, firstUserPrompt)) {
-                st.isSubagent = true;
-            }
-            if (st.isSubagent || !seenUserInput) {
-                st.pendingStepIndex = -1;
-                continue;
-            }
-
-            if (seedOnly) {
-                st.lastNotifiedStepIndex = maxStepIdx;
-                st.pendingStepIndex = -1;
-                continue;
-            }
-
-            if (lastStepObj.is_null() || !lastStepObj.is_object()) {
-                continue;
-            }
-
-            int lastStepIdx = lastStepObj.value("step_index", lastStepObj.value("index", -1));
-            if (lastStepIdx < 0 || lastStepIdx <= st.lastNotifiedStepIndex) {
-                st.pendingStepIndex = -1;
-                continue;
-            }
-
-            std::string lastType = lastStepObj.value("type", "");
-            std::string lastStatus = lastStepObj.value("status", "DONE");
-            if (lastStatus != "DONE") {
-                st.pendingStepIndex = -1;
-                continue;
-            }
-
-            // 1. Check for agent_question (ask_question tool call or ArtifactMetadata.RequestFeedback == true)
-            bool isAgentQuestion = false;
-            std::string questionSnippet;
-            if (lastStepObj.contains("tool_calls") && lastStepObj["tool_calls"].is_array()) {
-                for (const auto& tc : lastStepObj["tool_calls"]) {
-                    if (!tc.is_object()) continue;
-                    std::string tcName = tc.value("name", "");
-                    if (tcName.empty() && tc.contains("function") && tc["function"].is_object()) {
-                        tcName = tc["function"].value("name", "");
-                    }
-                    nlohmann::json argsObj = nlohmann::json::object();
-                    if (tc.contains("args")) {
-                        if (tc["args"].is_object()) argsObj = tc["args"];
-                        else if (tc["args"].is_string()) {
-                            auto p = nlohmann::json::parse(tc["args"].get<std::string>(), nullptr, false);
-                            if (!p.is_discarded() && p.is_object()) argsObj = p;
-                        }
-                    } else if (tc.contains("arguments")) {
-                        if (tc["arguments"].is_object()) argsObj = tc["arguments"];
-                        else if (tc["arguments"].is_string()) {
-                            auto p = nlohmann::json::parse(tc["arguments"].get<std::string>(), nullptr, false);
-                            if (!p.is_discarded() && p.is_object()) argsObj = p;
-                        }
-                    } else if (tc.contains("function") && tc["function"].is_object() &&
-                               tc["function"].contains("arguments")) {
-                        const auto& fa = tc["function"]["arguments"];
-                        if (fa.is_object()) argsObj = fa;
-                        else if (fa.is_string()) {
-                            auto p = nlohmann::json::parse(fa.get<std::string>(), nullptr, false);
-                            if (!p.is_discarded() && p.is_object()) argsObj = p;
-                        }
-                    }
-
-                    if (isAskQuestionToolName(tcName)) {
-                        isAgentQuestion = true;
-                        if (argsObj.contains("questions")) {
-                            nlohmann::json normQ = normalizeQuestionsJson(argsObj["questions"]);
-                            if (normQ.is_array() && !normQ.empty() && normQ[0].is_object()) {
-                                questionSnippet = trimText(normQ[0].value("question", ""));
-                            }
-                        }
-                        if (questionSnippet.empty() && argsObj.contains("question") && argsObj["question"].is_string()) {
-                            questionSnippet = trimText(argsObj["question"].get<std::string>());
-                        }
-                        break;
-                    }
-                    if ((tcName == "write_file" || tcName == "edit_file") &&
-                        argsObj.contains("ArtifactMetadata") && argsObj["ArtifactMetadata"].is_object() &&
-                        argsObj["ArtifactMetadata"].value("RequestFeedback", false)) {
-                        isAgentQuestion = true;
-                        questionSnippet = trimText(argsObj["ArtifactMetadata"].value("Summary", "Plan is ready for your review."));
-                        break;
-                    }
-                }
-            }
-
-            if (isAgentQuestion) {
-                AgentSessionEvent ev;
-                ev.event = "agent_question";
-                ev.conversationId = cid;
-                ev.source = source;
-                ev.title = st.cachedTitle.empty() ? ("Session " + cid.substr(0, std::min<size_t>(cid.size(), 8))) : st.cachedTitle;
-                ev.workspace = st.cachedWorkspace;
-                ev.snippet = questionSnippet.empty()
-                    ? "Agent is waiting for your input."
-                    : questionSnippet.substr(0, std::min<size_t>(questionSnippet.size(), 180));
-                ev.stepIndex = lastStepIdx;
-                ev.timestamp = static_cast<int64_t>(time(nullptr));
-
-                st.lastNotifiedStepIndex = lastStepIdx;
-                st.pendingStepIndex = -1;
-                gw.broadcastAgentSessionEvent(ev);
-                continue;
-            }
-
-            // 2. Check for prompt_answered (terminal PLANNER_RESPONSE with empty tool_calls and non-empty content, or CHECKPOINT)
-            bool hasToolCalls = lastStepObj.contains("tool_calls") &&
-                                lastStepObj["tool_calls"].is_array() &&
-                                !lastStepObj["tool_calls"].empty();
-            if ((lastType == "PLANNER_RESPONSE" && !hasToolCalls) || lastType == "CHECKPOINT") {
-                std::string replyContent = (lastType == "CHECKPOINT")
-                    ? std::string("Context compacted.")
-                    : trimText(lastStepObj.value("content", ""));
-                bool waitingForBgTask =
-                    (prevGenericContent.find("Tool is running as a background task with task id:") != std::string::npos) ||
-                    (prevGenericContent.find("Created the following subagent:") != std::string::npos);
-                if (!replyContent.empty() && !waitingForBgTask) {
-                    if (st.pendingStepIndex != lastStepIdx) {
-                        st.pendingStepIndex = lastStepIdx;
-                        st.pendingEvent = "prompt_answered";
-                        st.pendingSnippet = replyContent.substr(0, std::min<size_t>(replyContent.size(), 180));
-                        st.pendingSince = std::chrono::steady_clock::now();
-                    }
-                    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - st.pendingSince).count();
-                    if (elapsedMs >= settleMs) {
-                        AgentSessionEvent ev;
-                        ev.event = "prompt_answered";
-                        ev.conversationId = cid;
-                        ev.source = source;
-                        ev.title = st.cachedTitle.empty() ? ("Session " + cid.substr(0, std::min<size_t>(cid.size(), 8))) : st.cachedTitle;
-                        ev.workspace = st.cachedWorkspace;
-                        ev.snippet = st.pendingSnippet;
-                        ev.stepIndex = lastStepIdx;
-                        ev.timestamp = static_cast<int64_t>(time(nullptr));
-
-                        st.lastNotifiedStepIndex = lastStepIdx;
-                        st.pendingStepIndex = -1;
-                        gw.broadcastAgentSessionEvent(ev);
-                    }
+                st.subagentChecked = true;
+                st.isCachedSubagent = isSub;
+                if (isSub) {
+                    st.isSubagent = true;
                     continue;
                 }
+            } else {
+                st.subagentChecked = true;
+                st.isCachedSubagent = false;
+            }
+        }
+
+        if (isBgTick && fullDiscovery) {
+            nextWarmBrainItems.push_back(bItem);
+        }
+
+        if (!seedOnly && st.seeded &&
+            mtimeTicks == st.lastMtimeTicks &&
+            fsize == st.lastFileSize) {
+            if (st.pendingStepIndex < 0) {
+                continue;
+            }
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const int64_t elapsedMs = nowMs - st.pendingSinceMs;
+            if (elapsedMs >= settleMs) {
+                if (st.cachedWorkspace.empty()) {
+                    ensureBrainMetadataLoaded();
+                    auto wsIt = dbWorkspacesByConvId.find(cid);
+                    if (wsIt != dbWorkspacesByConvId.end()) {
+                        st.cachedWorkspace = wsIt->second;
+                    }
+                }
+                std::string evName = st.pendingEvent.empty() ? "prompt_answered" : st.pendingEvent;
+                pushNotification(
+                    cid,
+                    st.cachedTitle,
+                    evName,
+                    st.pendingSnippet,
+                    st.cachedWorkspace,
+                    st.pendingStepIndex,
+                    source);
+                st.lastNotifiedStepIndex = st.pendingStepIndex;
+                st.lastNotifiedEvent = evName;
+                clearPendingState(st);
+            }
+            continue;
+        }
+
+        bool fileTruncated = (st.parsedOffset > 0 && fsize < st.parsedOffset);
+        bool needReset = (fileTruncated || st.parsedOffset == 0 || st.cachedLastStepJson.empty());
+        if (needReset) {
+            st.parsedOffset = 0;
+            st.maxStepIdx = -1;
+            st.seenFirstValidStep = false;
+            st.seenUserInput = false;
+            st.firstUserPrompt.clear();
+            st.prevGenericContent.clear();
+            st.cachedLastStepJson.clear();
+            st.cachedTitle.clear();
+            st.cachedWorkspace.clear();
+        }
+
+        st.lastMtimeTicks = mtimeTicks;
+        st.lastFileSize = fsize;
+        st.seeded = true;
+
+        if (st.cachedTitle.empty()) {
+            fs::path taskMdPath = entryPath / "task.md";
+            if (computeFileStamp(taskMdPath).exists) {
+                std::ifstream tf(taskMdPath);
+                std::string tLine;
+                while (std::getline(tf, tLine)) {
+                    std::string trimmed = trimText(tLine);
+                    if (!trimmed.empty() && trimmed[0] == '#') {
+                        size_t hPos = trimmed.find_first_not_of("# \t");
+                        if (hPos != std::string::npos) {
+                            st.cachedTitle = trimmed.substr(hPos, 80);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (st.cachedWorkspace.empty()) {
+            ensureBrainMetadataLoaded();
+            auto wsIt = dbWorkspacesByConvId.find(cid);
+            if (wsIt != dbWorkspacesByConvId.end()) {
+                st.cachedWorkspace = wsIt->second;
+            }
+        }
+
+        std::ifstream in(tPath, std::ios::in | std::ios::binary);
+        if (!in.is_open()) continue;
+
+        if (st.parsedOffset > 0) {
+            _transcriptTailReadCount.fetch_add(1, std::memory_order_relaxed);
+            in.seekg(static_cast<std::streamoff>(st.parsedOffset), std::ios::beg);
+        } else {
+            _transcriptFullReadCount.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        nlohmann::json lastStepObj;
+        bool updatedLastStep = false;
+        uintmax_t currentOffset = st.parsedOffset;
+        std::string line;
+        while (std::getline(in, line)) {
+            bool atEof = in.eof();
+            uintmax_t nextOffset = currentOffset + line.size() + (atEof ? 0 : 1);
+            currentOffset = nextOffset;
+
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                if (!atEof) {
+                    st.parsedOffset = nextOffset;
+                }
+                continue;
+            }
+            auto j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) {
+                continue;
             }
 
-            st.pendingStepIndex = -1;
+            st.parsedOffset = nextOffset;
+
+            int sIdx = j.value("step_index", j.value("index", -1));
+            if (sIdx > st.maxStepIdx) {
+                st.maxStepIdx = sIdx;
+            }
+            std::string sType = j.value("type", "");
+            if (!st.seenFirstValidStep) {
+                st.seenFirstValidStep = true;
+                if (sType == "SYSTEM_MESSAGE" || j.value("source", "") == "SYSTEM") {
+                    st.isSubagent = true;
+                    st.isCachedSubagent = true;
+                    break;
+                }
+            }
+            if (st.cachedWorkspace.empty()) {
+                std::string rawContent = j.value("content", "");
+                auto cwdPos = rawContent.find("Command Working Directory: ");
+                if (cwdPos != std::string::npos) {
+                    size_t start = cwdPos + 27;
+                    size_t end = rawContent.find_first_of("\r\n\"", start);
+                    st.cachedWorkspace = trimText(
+                        (end == std::string::npos) ? rawContent.substr(start)
+                                                   : rawContent.substr(start, end - start));
+                }
+            }
+            if (sType == "USER_INPUT") {
+                st.seenUserInput = true;
+                if (st.firstUserPrompt.empty()) {
+                    st.firstUserPrompt = stripUserTags(j.value("content", ""));
+                }
+            }
+            if (st.cachedTitle.empty() && sType == "USER_INPUT") {
+                std::string uText = stripUserTags(j.value("content", ""));
+                if (!uText.empty()) {
+                    auto nlPos = uText.find('\n');
+                    if (nlPos != std::string::npos) {
+                        uText = uText.substr(0, nlPos);
+                    }
+                    st.cachedTitle = uText.substr(0, std::min<size_t>(uText.size(), 80));
+                }
+            }
+            if (sType == "GENERIC" || sType == "SYSTEM_MESSAGE") {
+                st.prevGenericContent = j.value("content", "");
+            } else if (sType == "USER_INPUT") {
+                st.prevGenericContent.clear();
+            }
+            lastStepObj = std::move(j);
+            updatedLastStep = true;
         }
+
+        if (updatedLastStep) {
+            st.cachedLastStepJson = lastStepObj.dump();
+        } else if (!st.cachedLastStepJson.empty()) {
+            lastStepObj = nlohmann::json::parse(st.cachedLastStepJson, nullptr, false);
+        }
+
+        int maxStepIdx = st.maxStepIdx;
+        const std::string& firstUserPrompt = st.firstUserPrompt;
+        const std::string& prevGenericContent = st.prevGenericContent;
+        bool seenUserInput = st.seenUserInput;
+
+        if (fileTruncated && st.lastNotifiedStepIndex > maxStepIdx) {
+            st.lastNotifiedStepIndex = maxStepIdx;
+        }
+
+        if (isAutomatedOctiBotSession(st.cachedWorkspace, firstUserPrompt)) {
+            st.isSubagent = true;
+            st.isCachedSubagent = true;
+        }
+        if (st.isSubagent || !seenUserInput) {
+            clearPendingState(st);
+            continue;
+        }
+
+        if (seedOnly) {
+            st.lastNotifiedStepIndex = maxStepIdx;
+            clearPendingState(st);
+            continue;
+        }
+
+        if (lastStepObj.is_null() || !lastStepObj.is_object()) {
+            continue;
+        }
+
+        int lastStepIdx = lastStepObj.value("step_index", lastStepObj.value("index", -1));
+        if (lastStepIdx < 0 || lastStepIdx <= st.lastNotifiedStepIndex) {
+            clearPendingState(st);
+            continue;
+        }
+
+        std::string lastType = lastStepObj.value("type", "");
+        std::string lastStatus = lastStepObj.value("status", "DONE");
+        if (lastStatus != "DONE") {
+            clearPendingState(st);
+            continue;
+        }
+
+        // 1. Check for agent_question (ask_question tool call or ArtifactMetadata.RequestFeedback == true)
+        bool isAgentQuestion = false;
+        std::string questionSnippet;
+        if (lastStepObj.contains("tool_calls") && lastStepObj["tool_calls"].is_array()) {
+            for (const auto& tc : lastStepObj["tool_calls"]) {
+                if (!tc.is_object()) continue;
+                std::string tcName = tc.value("name", "");
+                if (tcName.empty() && tc.contains("function") && tc["function"].is_object()) {
+                    tcName = tc["function"].value("name", "");
+                }
+                nlohmann::json argsObj = nlohmann::json::object();
+                if (tc.contains("args")) {
+                    if (tc["args"].is_object()) argsObj = tc["args"];
+                    else if (tc["args"].is_string()) {
+                        auto p = nlohmann::json::parse(tc["args"].get<std::string>(), nullptr, false);
+                        if (!p.is_discarded() && p.is_object()) argsObj = p;
+                    }
+                } else if (tc.contains("arguments")) {
+                    if (tc["arguments"].is_object()) argsObj = tc["arguments"];
+                    else if (tc["arguments"].is_string()) {
+                        auto p = nlohmann::json::parse(tc["arguments"].get<std::string>(), nullptr, false);
+                        if (!p.is_discarded() && p.is_object()) argsObj = p;
+                    }
+                } else if (tc.contains("function") && tc["function"].is_object() &&
+                           tc["function"].contains("arguments")) {
+                    const auto& fa = tc["function"]["arguments"];
+                    if (fa.is_object()) argsObj = fa;
+                    else if (fa.is_string()) {
+                        auto p = nlohmann::json::parse(fa.get<std::string>(), nullptr, false);
+                        if (!p.is_discarded() && p.is_object()) argsObj = p;
+                    }
+                }
+
+                if (isAskQuestionToolName(tcName)) {
+                    isAgentQuestion = true;
+                    if (argsObj.contains("questions")) {
+                        nlohmann::json normQ = normalizeQuestionsJson(argsObj["questions"]);
+                        if (normQ.is_array() && !normQ.empty() && normQ[0].is_object()) {
+                            questionSnippet = trimText(normQ[0].value("question", ""));
+                        }
+                    }
+                    if (questionSnippet.empty() && argsObj.contains("question") && argsObj["question"].is_string()) {
+                        questionSnippet = trimText(argsObj["question"].get<std::string>());
+                    }
+                    break;
+                }
+                if ((tcName == "write_file" || tcName == "edit_file") &&
+                    argsObj.contains("ArtifactMetadata") && argsObj["ArtifactMetadata"].is_object() &&
+                    argsObj["ArtifactMetadata"].value("RequestFeedback", false)) {
+                    isAgentQuestion = true;
+                    questionSnippet = trimText(argsObj["ArtifactMetadata"].value("Summary", "Plan is ready for your review."));
+                    break;
+                }
+            }
+        }
+
+        if (isAgentQuestion) {
+            std::string snippet = questionSnippet.empty()
+                ? "Agent is waiting for your input."
+                : questionSnippet.substr(0, std::min<size_t>(questionSnippet.size(), 180));
+            pushNotification(
+                cid,
+                st.cachedTitle,
+                "agent_question",
+                snippet,
+                st.cachedWorkspace,
+                lastStepIdx,
+                source);
+            st.lastNotifiedStepIndex = lastStepIdx;
+            st.lastNotifiedEvent = "agent_question";
+            clearPendingState(st);
+            continue;
+        }
+
+        // 2. Check for prompt_answered (terminal PLANNER_RESPONSE with empty tool_calls and non-empty content, or CHECKPOINT)
+        bool hasToolCalls = lastStepObj.contains("tool_calls") &&
+                            lastStepObj["tool_calls"].is_array() &&
+                            !lastStepObj["tool_calls"].empty();
+        if ((lastType == "PLANNER_RESPONSE" && !hasToolCalls) || lastType == "CHECKPOINT") {
+            std::string replyContent = (lastType == "CHECKPOINT")
+                ? std::string("Context compacted.")
+                : trimText(lastStepObj.value("content", ""));
+            bool waitingForBgTask =
+                (prevGenericContent.find("Tool is running as a background task with task id:") != std::string::npos) ||
+                (prevGenericContent.find("Created the following subagent:") != std::string::npos);
+            if (!replyContent.empty() && !waitingForBgTask) {
+                const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (st.pendingStepIndex != lastStepIdx) {
+                    st.pendingStepIndex = lastStepIdx;
+                    st.pendingEvent = "prompt_answered";
+                    st.pendingSnippet = replyContent.substr(0, std::min<size_t>(replyContent.size(), 180));
+                    st.pendingSince = std::chrono::steady_clock::now();
+                    st.pendingSinceMs = nowMs;
+                }
+                const int64_t elapsedMs = nowMs - st.pendingSinceMs;
+                if (elapsedMs >= settleMs) {
+                    pushNotification(
+                        cid,
+                        st.cachedTitle,
+                        st.pendingEvent,
+                        st.pendingSnippet,
+                        st.cachedWorkspace,
+                        lastStepIdx,
+                        source);
+                    st.lastNotifiedStepIndex = lastStepIdx;
+                    st.lastNotifiedEvent = st.pendingEvent;
+                    clearPendingState(st);
+                }
+                continue;
+            }
+        }
+
+        clearPendingState(st);
     }
 
     // Also scan Claude Code and Cursor transcripts for agent_question and prompt_answered events
-    struct ProviderWatchItem {
-        std::string cid;
-        std::string source;
-        std::string projectSlug;
-        fs::path transcriptPath;
-    };
-    std::vector<ProviderWatchItem> providerItems;
-
-    std::string claudeRoot = getClaudeProjectsDir();
-    if (!claudeRoot.empty()) {
-        std::error_code ec;
-        if (fs::exists(claudeRoot, ec) && fs::is_directory(claudeRoot, ec)) {
-            for (const auto& projEntry : fs::directory_iterator(claudeRoot, ec)) {
-                if (ec || !projEntry.is_directory()) continue;
-                std::string slug = projEntry.path().filename().string();
-                if (slug.empty() || slug[0] == '.') continue;
-                std::error_code subEc;
-                for (const auto& fEntry : fs::directory_iterator(projEntry.path(), subEc)) {
-                    if (subEc || !fEntry.is_regular_file()) continue;
-                    if (fEntry.path().extension() != ".jsonl") continue;
-                    std::string cid = fEntry.path().stem().string();
-                    if (cid.empty() || cid[0] == '.') continue;
-                    providerItems.push_back({cid, "claude", slug, fEntry.path()});
+    std::vector<BgProviderWatchItem> providerItems;
+    if (fullDiscovery) {
+        std::string claudeRoot = getClaudeProjectsDir();
+        if (!claudeRoot.empty()) {
+            std::error_code ec;
+            if (fs::exists(claudeRoot, ec) && fs::is_directory(claudeRoot, ec)) {
+                for (const auto& projEntry : fs::directory_iterator(claudeRoot, ec)) {
+                    if (ec || !projEntry.is_directory()) continue;
+                    std::string slug = projEntry.path().filename().string();
+                    if (slug.empty() || slug[0] == '.') continue;
+                    std::error_code subEc;
+                    for (const auto& fEntry : fs::directory_iterator(projEntry.path(), subEc)) {
+                        if (subEc || !fEntry.is_regular_file()) continue;
+                        if (fEntry.path().extension() != ".jsonl") continue;
+                        std::string cid = fEntry.path().stem().string();
+                        if (cid.empty() || cid[0] == '.') continue;
+                        providerItems.push_back({cid, "claude", slug, fEntry.path()});
+                    }
                 }
             }
         }
-    }
 
-    std::string cursorRoot = getCursorProjectsDir();
-    if (!cursorRoot.empty()) {
-        std::set<std::string> cursorSubagentIds;
-        std::map<std::string, uint64_t> dummyParentTs;
-        collectCursorSubagentIdsAndParentMtimes(cursorRoot, cursorSubagentIds, dummyParentTs);
+        std::string cursorRoot = getCursorProjectsDir();
+        if (!cursorRoot.empty()) {
+            std::set<std::string> cursorSubagentIds;
+            std::map<std::string, uint64_t> dummyParentTs;
+            collectCursorSubagentIdsAndParentMtimes(
+                cursorRoot, cursorSubagentIds, dummyParentTs, &_cursorStoreDbOpenCount);
 
-        std::error_code ec;
-        if (fs::exists(cursorRoot, ec) && fs::is_directory(cursorRoot, ec)) {
-            for (const auto& projEntry : fs::directory_iterator(cursorRoot, ec)) {
-                if (ec || !projEntry.is_directory()) continue;
-                std::string slug = projEntry.path().filename().string();
-                if (slug.empty() || slug[0] == '.') continue;
-                fs::path transDir = projEntry.path() / "agent-transcripts";
-                std::error_code subEc;
-                if (!fs::exists(transDir, subEc) || !fs::is_directory(transDir, subEc)) continue;
-                for (const auto& convEntry : fs::directory_iterator(transDir, subEc)) {
-                    if (subEc) continue;
-                    if (convEntry.is_directory()) {
-                        std::string cid = convEntry.path().filename().string();
-                        if (cid.empty() || cid[0] == '.' || cid == "subagents") continue;
-                        if (cursorSubagentIds.count(cid)) continue;
-                        fs::path jPath = convEntry.path() / (cid + ".jsonl");
-                        std::error_code fEc;
-                        if (fs::exists(jPath, fEc) && !fEc) {
-                            providerItems.push_back({cid, "cursor", slug, jPath});
-                        }
-                    } else if (convEntry.is_regular_file() && convEntry.path().extension() == ".jsonl") {
-                        std::string cid = convEntry.path().stem().string();
-                        if (!cid.empty() && cid[0] != '.' && !cursorSubagentIds.count(cid)) {
-                            providerItems.push_back({cid, "cursor", slug, convEntry.path()});
+            std::error_code ec;
+            if (fs::exists(cursorRoot, ec) && fs::is_directory(cursorRoot, ec)) {
+                for (const auto& projEntry : fs::directory_iterator(cursorRoot, ec)) {
+                    if (ec || !projEntry.is_directory()) continue;
+                    std::string slug = projEntry.path().filename().string();
+                    if (slug.empty() || slug[0] == '.') continue;
+                    fs::path transDir = projEntry.path() / "agent-transcripts";
+                    std::error_code subEc;
+                    if (!fs::exists(transDir, subEc) || !fs::is_directory(transDir, subEc)) continue;
+                    for (const auto& convEntry : fs::directory_iterator(transDir, subEc)) {
+                        if (subEc) continue;
+                        if (convEntry.is_directory()) {
+                            std::string cid = convEntry.path().filename().string();
+                            if (cid.empty() || cid[0] == '.' || cid == "subagents") continue;
+                            if (cursorSubagentIds.count(cid)) continue;
+                            fs::path jPath = convEntry.path() / (cid + ".jsonl");
+                            if (computeFileStamp(jPath).exists) {
+                                providerItems.push_back({cid, "cursor", slug, std::move(jPath)});
+                            }
+                        } else if (convEntry.is_regular_file() && convEntry.path().extension() == ".jsonl") {
+                            std::string cid = convEntry.path().stem().string();
+                            if (!cid.empty() && cid[0] != '.' && !cursorSubagentIds.count(cid)) {
+                                providerItems.push_back({cid, "cursor", slug, convEntry.path()});
+                            }
                         }
                     }
                 }
             }
         }
+    } else {
+        providerItems = std::move(cachedProviderItems);
     }
 
+    std::vector<BgProviderWatchItem> nextWarmProviderItems;
     for (const auto& item : providerItems) {
-        std::error_code fEc;
-        auto mtime = fs::last_write_time(item.transcriptPath, fEc);
-        if (fEc) continue;
-        auto fsize = fs::file_size(item.transcriptPath, fEc);
-        if (fEc) continue;
+        FileStamp pStamp = computeFileStamp(item.transcriptPath);
+        if (!pStamp.exists) continue;
 
-        auto ageSec = std::chrono::duration_cast<std::chrono::seconds>(
-            fs::file_time_type::clock::now() - mtime).count();
+        int64_t mtimeTicks = pStamp.mtimeTicks;
+        uintmax_t fsize = pStamp.fileSize;
+        int64_t ageSec = nowEpochSec - (mtimeTicks / 1000000000LL);
         bool alreadyTracked = (_watchedTranscripts.find(item.cid) != _watchedTranscripts.end());
         if (ageSec > 900 && !alreadyTracked) {
             continue;
         }
-
-        int64_t mtimeTicks = mtime.time_since_epoch().count();
         WatchedTranscriptState& st = _watchedTranscripts[item.cid];
+        if (st.isSubagent) {
+            continue;
+        }
+        if (isBgTick && fullDiscovery) {
+            nextWarmProviderItems.push_back(item);
+        }
 
         if (!seedOnly && st.seeded &&
             mtimeTicks == st.lastMtimeTicks &&
-            fsize == st.lastFileSize &&
-            st.pendingStepIndex < 0) {
+            fsize == st.lastFileSize) {
+            if (st.pendingStepIndex < 0) {
+                continue;
+            }
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const int64_t elapsedMs = nowMs - st.pendingSinceMs;
+            if (elapsedMs >= settleMs) {
+                std::string evName = st.pendingEvent.empty() ? "prompt_answered" : st.pendingEvent;
+                pushNotification(
+                    item.cid,
+                    st.cachedTitle,
+                    evName,
+                    st.pendingSnippet,
+                    st.cachedWorkspace,
+                    st.pendingStepIndex,
+                    item.source);
+                st.lastNotifiedStepIndex = st.pendingStepIndex;
+                st.lastNotifiedEvent = evName;
+                clearPendingState(st);
+            }
             continue;
         }
 
@@ -12147,14 +12638,15 @@ void WebServer::scanTranscriptsForNotifications(bool seedOnly) {
         st.lastFileSize = fsize;
         st.seeded = true;
 
-        auto parsed = parseProviderTranscriptJsonl(item.transcriptPath, item.source, -1, item.projectSlug, seedOnly);
+        auto parsed = parseProviderTranscriptJsonl(
+            item.transcriptPath, item.source, -1, item.projectSlug, seedOnly, true);
         if (!parsed.hasValidTurns || parsed.firstPrompt.empty()) {
-            st.pendingStepIndex = -1;
+            clearPendingState(st);
             continue;
         }
         if (isAutomatedOctiBotSession(parsed.workspacePath, parsed.firstPrompt)) {
             st.isSubagent = true;
-            st.pendingStepIndex = -1;
+            clearPendingState(st);
             continue;
         }
         if (st.cachedTitle.empty() && !parsed.firstPrompt.empty()) {
@@ -12174,7 +12666,7 @@ void WebServer::scanTranscriptsForNotifications(bool seedOnly) {
         int maxStepIdx = parsed.totalSteps - 1;
         if (seedOnly) {
             st.lastNotifiedStepIndex = maxStepIdx;
-            st.pendingStepIndex = -1;
+            clearPendingState(st);
             continue;
         }
 
@@ -12185,7 +12677,7 @@ void WebServer::scanTranscriptsForNotifications(bool seedOnly) {
         const auto& lastStepObj = parsed.steps.back();
         int lastStepIdx = lastStepObj.value("stepIndex", maxStepIdx);
         if (lastStepIdx < 0 || lastStepIdx <= st.lastNotifiedStepIndex) {
-            st.pendingStepIndex = -1;
+            clearPendingState(st);
             continue;
         }
 
@@ -12224,23 +12716,20 @@ void WebServer::scanTranscriptsForNotifications(bool seedOnly) {
         }
 
         if (isAgentQuestion) {
-            AgentSessionEvent ev;
-            ev.event = "agent_question";
-            ev.conversationId = item.cid;
-            ev.source = item.source;
-            ev.title = st.cachedTitle.empty()
-                ? ("Session " + item.cid.substr(0, std::min<size_t>(item.cid.size(), 8)))
-                : st.cachedTitle;
-            ev.workspace = st.cachedWorkspace;
-            ev.snippet = questionSnippet.empty()
+            std::string snippet = questionSnippet.empty()
                 ? "Agent is waiting for your input."
                 : questionSnippet.substr(0, std::min<size_t>(questionSnippet.size(), 180));
-            ev.stepIndex = lastStepIdx;
-            ev.timestamp = static_cast<int64_t>(time(nullptr));
-
+            pushNotification(
+                item.cid,
+                st.cachedTitle,
+                "agent_question",
+                snippet,
+                st.cachedWorkspace,
+                lastStepIdx,
+                item.source);
             st.lastNotifiedStepIndex = lastStepIdx;
-            st.pendingStepIndex = -1;
-            gw.broadcastAgentSessionEvent(ev);
+            st.lastNotifiedEvent = "agent_question";
+            clearPendingState(st);
             continue;
         }
 
@@ -12251,36 +12740,41 @@ void WebServer::scanTranscriptsForNotifications(bool seedOnly) {
         if (lastType == "PLANNER_RESPONSE" && !hasToolCalls && !isSubagentStep) {
             std::string replyContent = trimText(lastStepObj.value("text", ""));
             if (!replyContent.empty()) {
+                const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
                 if (st.pendingStepIndex != lastStepIdx) {
                     st.pendingStepIndex = lastStepIdx;
                     st.pendingEvent = "prompt_answered";
                     st.pendingSnippet = replyContent.substr(0, std::min<size_t>(replyContent.size(), 180));
                     st.pendingSince = std::chrono::steady_clock::now();
+                    st.pendingSinceMs = nowMs;
                 }
-                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - st.pendingSince).count();
+                const int64_t elapsedMs = nowMs - st.pendingSinceMs;
                 if (elapsedMs >= settleMs) {
-                    AgentSessionEvent ev;
-                    ev.event = "prompt_answered";
-                    ev.conversationId = item.cid;
-                    ev.source = item.source;
-                    ev.title = st.cachedTitle.empty()
-                        ? ("Session " + item.cid.substr(0, std::min<size_t>(item.cid.size(), 8)))
-                        : st.cachedTitle;
-                    ev.workspace = st.cachedWorkspace;
-                    ev.snippet = st.pendingSnippet;
-                    ev.stepIndex = lastStepIdx;
-                    ev.timestamp = static_cast<int64_t>(time(nullptr));
-
+                    pushNotification(
+                        item.cid,
+                        st.cachedTitle,
+                        st.pendingEvent,
+                        st.pendingSnippet,
+                        st.cachedWorkspace,
+                        lastStepIdx,
+                        item.source);
                     st.lastNotifiedStepIndex = lastStepIdx;
-                    st.pendingStepIndex = -1;
-                    gw.broadcastAgentSessionEvent(ev);
+                    st.lastNotifiedEvent = st.pendingEvent;
+                    clearPendingState(st);
                 }
                 continue;
             }
         }
 
-        st.pendingStepIndex = -1;
+        clearPendingState(st);
+    }
+
+    if (isBgTick && fullDiscovery) {
+        std::lock_guard<std::mutex> bgLock(s_bgScanCacheMutex);
+        BgNotificationScanCache& bgCache = s_bgScanCacheByServer[this];
+        bgCache.brainItems = std::move(nextWarmBrainItems);
+        bgCache.providerItems = std::move(nextWarmProviderItems);
     }
 }
 
@@ -12292,6 +12786,10 @@ void WebServer::stop() {
     if (_notificationThread && _notificationThread->joinable()) {
         _notificationThread->join();
         _notificationThread.reset();
+    }
+    {
+        std::lock_guard<std::mutex> bgLock(s_bgScanCacheMutex);
+        s_bgScanCacheByServer.erase(this);
     }
 
     MobileGateway& gw = _mobileGateway ? *_mobileGateway : MobileGateway::getInstance();

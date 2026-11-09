@@ -71,6 +71,7 @@ test: all
 	@$(TEST_ENV) ./$(BUILD_DIR)/test_easyeda_converter_props
 	@$(TEST_ENV) ./$(BUILD_DIR)/test_eda_surfaces
 	@$(TEST_ENV) ./$(BUILD_DIR)/test_mcp_streamable_http
+	@$(TEST_ENV) ./$(BUILD_DIR)/test_notification_scanner_cache
 ifeq ($(SANITIZE_CANARY),1)
 	@$(TEST_ENV) ./$(BUILD_DIR)/test_sanitizer_canary
 endif
