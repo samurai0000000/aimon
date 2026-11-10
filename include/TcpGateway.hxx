@@ -43,6 +43,7 @@ struct ClientConnection {
 
 struct PendingCall {
     std::string reqId;
+    int clientId = -1;
     std::mutex mutex;
     std::condition_variable cv;
     bool completed = false;
@@ -67,6 +68,9 @@ public:
                   nlohmann::json& outResult,
                   std::string& outErrorMessage,
                   int timeoutMs = 45000);
+
+    static int calculateToolTimeoutMs(const std::string& toolName,
+                                      const nlohmann::json& arguments);
 
     bool getBestToolProvider(const std::string& toolName,
                              DynamicTool& outTool,

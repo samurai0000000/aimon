@@ -1115,12 +1115,7 @@ nlohmann::json McpServer::handleToolsCall(const nlohmann::json& id, const nlohma
         nlohmann::json gwResult;
         std::string gwError;
 
-        int timeoutMs = 45000;
-        if (args.contains("timeout_sec") && args["timeout_sec"].is_number()) {
-            timeoutMs = (args["timeout_sec"].get<int>() + 10) * 1000;
-        } else if (toolName.find("flash") != std::string::npos) {
-            timeoutMs = 180000;
-        }
+        int timeoutMs = TcpGateway::calculateToolTimeoutMs(toolName, args);
 
         bool ok = _tcpGateway->callTool(toolName, args, gwResult, gwError, timeoutMs);
         if (!ok) {

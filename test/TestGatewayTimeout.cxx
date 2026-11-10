@@ -25,48 +25,59 @@ using namespace aimon;
 static void testTimeoutCalculation() {
     std::cout << "[TEST] 1. Timeout calculation formula..." << std::endl;
 
-    auto calculateTimeout = [](const std::string& toolName, const nlohmann::json& args) -> int {
-        int timeoutMs = 45000;
-        if (args.contains("timeout_sec") && args["timeout_sec"].is_number()) {
-            timeoutMs = (args["timeout_sec"].get<int>() + 10) * 1000;
-        } else if (toolName.find("flash") != std::string::npos) {
-            timeoutMs = 180000;
-        }
-        return timeoutMs;
-    };
-
     // Default case (no timeout_sec, non-flash tool)
     {
         nlohmann::json args = nlohmann::json::object();
-        int t = calculateTimeout("embdevenv_get_target_status", args);
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_get_target_status", args);
         assert(t == 45000);
     }
 
     // Console catch bootloader with default 30s timeout_sec
     {
         nlohmann::json args = {{"timeout_sec", 30}};
-        int t = calculateTimeout("embdevenv_console_catch_bootloader", args);
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_console_catch_bootloader", args);
         assert(t == 40000);
     }
 
     // Console catch bootloader with 60s timeout_sec
     {
         nlohmann::json args = {{"timeout_sec", 60}};
-        int t = calculateTimeout("embdevenv_console_catch_bootloader", args);
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_console_catch_bootloader", args);
         assert(t == 70000);
+    }
+
+    // Console expect with timeout_ms (2000ms + 10s grace = 12000ms)
+    {
+        nlohmann::json args = {{"timeout_ms", 2000}};
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_console_expect", args);
+        assert(t == 12000);
+    }
+
+    // Console expect without explicit timeout (60s default + 10s grace = 70000ms)
+    {
+        nlohmann::json args = nlohmann::json::object();
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_console_expect", args);
+        assert(t == 70000);
+    }
+
+    // Console load without explicit timeout (300s default + 10s grace = 310000ms)
+    {
+        nlohmann::json args = nlohmann::json::object();
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_console_load", args);
+        assert(t == 310000);
     }
 
     // Flash tool without timeout_sec
     {
         nlohmann::json args = nlohmann::json::object();
-        int t = calculateTimeout("embdevenv_flash_target", args);
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_flash_target", args);
         assert(t == 180000);
     }
 
     // Flash tool with custom timeout_sec
     {
         nlohmann::json args = {{"timeout_sec", 300}};
-        int t = calculateTimeout("embdevenv_flash_target", args);
+        int t = TcpGateway::calculateToolTimeoutMs("embdevenv_flash_target", args);
         assert(t == 310000);
     }
 

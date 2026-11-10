@@ -159,9 +159,22 @@ void TcpGateway::listenerLoop() {
             break;
         }
 
-        // Enable TCP_NODELAY
+        // Enable TCP_NODELAY and TCP keepalive
         int flag = 1;
         ::setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+        ::setsockopt(clientFd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+#ifdef TCP_KEEPIDLE
+        int keepIdle = 15;
+        ::setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
+#endif
+#ifdef TCP_KEEPINTVL
+        int keepIntvl = 5;
+        ::setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPINTVL, &keepIntvl, sizeof(keepIntvl));
+#endif
+#ifdef TCP_KEEPCNT
+        int keepCnt = 3;
+        ::setsockopt(clientFd, IPPROTO_TCP, TCP_KEEPCNT, &keepCnt, sizeof(keepCnt));
+#endif
 
         char clientIp[INET_ADDRSTRLEN] = {0};
         ::inet_ntop(AF_INET, &clientAddr.sin_addr, clientIp, sizeof(clientIp));
@@ -265,6 +278,9 @@ void TcpGateway::clientReadLoop(std::shared_ptr<ClientConnection> client) {
     {
         std::lock_guard<std::mutex> lock(_pendingMutex);
         for (auto& pair : _pendingCalls) {
+            if (pair.second->clientId >= 0 && pair.second->clientId != client->clientId) {
+                continue;
+            }
             std::lock_guard<std::mutex> callLock(pair.second->mutex);
             if (!pair.second->completed) {
                 pair.second->errorMessage = "Subsystem disconnected during tool execution";
@@ -517,6 +533,35 @@ void TcpGateway::handleIncomingJson(std::shared_ptr<ClientConnection> client,
     }
 }
 
+int TcpGateway::calculateToolTimeoutMs(const std::string& toolName,
+                                       const nlohmann::json& arguments) {
+    if (arguments.is_object()) {
+        if (arguments.contains("timeout_sec") && arguments["timeout_sec"].is_number()) {
+            double sec = arguments["timeout_sec"].get<double>();
+            if (sec > 0.0) {
+                return static_cast<int>(sec * 1000.0) + 10000;
+            }
+        }
+        if (arguments.contains("timeout_ms") && arguments["timeout_ms"].is_number()) {
+            int ms = arguments["timeout_ms"].get<int>();
+            if (ms > 0) {
+                return ms + 10000;
+            }
+        }
+    }
+
+    if (toolName == "embdevenv_console_load") {
+        return 310000;
+    }
+    if (toolName.find("flash") != std::string::npos) {
+        return 180000;
+    }
+    if (toolName == "embdevenv_console_expect") {
+        return 70000;
+    }
+    return 45000;
+}
+
 bool TcpGateway::callTool(const std::string& toolName,
                          const nlohmann::json& arguments,
                          nlohmann::json& outResult,
@@ -549,6 +594,7 @@ bool TcpGateway::callTool(const std::string& toolName,
         std::string reqId = "aimon-gw-" + std::to_string(_nextRequestId.fetch_add(1));
         auto pending = std::make_shared<PendingCall>();
         pending->reqId = reqId;
+        pending->clientId = client->clientId;
 
         {
             std::lock_guard<std::mutex> lock(_pendingMutex);
