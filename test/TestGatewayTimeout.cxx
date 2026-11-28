@@ -679,6 +679,266 @@ static void testCapabilityRankedMultiClientRouting() {
     }
 }
 
+static void testOctibotMultiHostRouting() {
+    std::cout << "[TEST] 5. Multi-host octibot_* bot_handle routing, fallback, and fleet status merge..." << std::endl;
+
+    const int testPort = 29888;
+    DynamicToolRegistry registry;
+    TcpGateway gateway(registry);
+    assert(gateway.start("127.0.0.1", testPort));
+
+    auto connectClient = [testPort]() -> int {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        struct sockaddr_in saddr;
+        std::memset(&saddr, 0, sizeof(saddr));
+        saddr.sin_family = AF_INET;
+        saddr.sin_port = htons(testPort);
+        ::inet_pton(AF_INET, "127.0.0.1", &saddr.sin_addr);
+        bool ok = false;
+        for (int i = 0; i < 20; ++i) {
+            if (::connect(fd, (struct sockaddr*)&saddr, sizeof(saddr)) == 0) {
+                ok = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        assert(ok);
+        return fd;
+    };
+
+    struct MockOctiHost {
+        std::string hostLabel;
+        std::string shortName;
+        std::vector<std::string> bots;
+        int fd = -1;
+        std::atomic<bool> running{true};
+        std::atomic<int> callCount{0};
+        std::thread worker{};
+
+        MockOctiHost(const std::string& h, const std::string& s, const std::vector<std::string>& b)
+            : hostLabel(h), shortName(s), bots(b) {}
+    };
+
+    auto startMockHost = [&](MockOctiHost& host, int regId) {
+        host.fd = connectClient();
+        int fd = host.fd;
+        host.worker = std::thread([fd, &host]() {
+            std::string buffer;
+            char buf[2048];
+            while (host.running.load()) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(fd, &rfds);
+                struct timeval tv{0, 20000};
+                int ret = ::select(fd + 1, &rfds, nullptr, nullptr, &tv);
+                if (ret <= 0) continue;
+                ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n <= 0) break;
+                buffer.append(buf, n);
+                size_t pos;
+                while ((pos = buffer.find('\n')) != std::string::npos) {
+                    std::string line = buffer.substr(0, pos);
+                    buffer.erase(0, pos + 1);
+                    if (line.empty()) continue;
+                    auto j = nlohmann::json::parse(line, nullptr, false);
+                    if (j.is_discarded()) continue;
+                    if (j.value("method", "") != "tools/call") continue;
+
+                    host.callCount.fetch_add(1);
+                    auto reqId = j["id"];
+                    std::string toolName = j["params"].value("name", "");
+                    nlohmann::json args = j["params"].value("arguments", nlohmann::json::object());
+                    std::string bh = args.value("bot_handle", "");
+                    while (!bh.empty() && (bh.front() == ' ' || bh.front() == '@')) bh.erase(bh.begin());
+                    while (!bh.empty() && bh.back() == ' ') bh.pop_back();
+
+                    nlohmann::json payload;
+                    bool isError = false;
+
+                    if (toolName == "octibot_get_status" && (bh == "all" || bh == "*")) {
+                        nlohmann::json botArr = nlohmann::json::array();
+                        for (const auto& b : host.bots) {
+                            botArr.push_back({
+                                {"handle", b},
+                                {"ok", true},
+                                {"running", true},
+                                {"host", host.hostLabel}
+                            });
+                        }
+                        payload = {
+                            {"ok", true},
+                            {"bots", botArr},
+                            {"in_process_bots", botArr}
+                        };
+                    } else if (bh.empty()) {
+                        nlohmann::json botArr = nlohmann::json::array();
+                        for (const auto& b : host.bots) {
+                            botArr.push_back({{"handle", b}, {"ok", true}, {"running", true}});
+                        }
+                        payload = {
+                            {"ok", true},
+                            {"handle", host.shortName},
+                            {"host", host.hostLabel},
+                            {"in_process_bots", botArr}
+                        };
+                    } else {
+                        std::string matchedBot;
+                        for (const auto& b : host.bots) {
+                            if (b == bh || (b.size() > bh.size() &&
+                                b.compare(b.size() - bh.size(), bh.size(), bh) == 0 &&
+                                b[b.size() - bh.size() - 1] == '-')) {
+                                matchedBot = b;
+                                break;
+                            }
+                        }
+                        if (matchedBot.empty()) {
+                            isError = true;
+                            payload = {
+                                {"ok", false},
+                                {"error", "Bot @" + bh + " is not active in this process"}
+                            };
+                        } else {
+                            payload = {
+                                {"ok", true},
+                                {"handle", matchedBot},
+                                {"host", host.hostLabel},
+                                {"tool", toolName}
+                            };
+                        }
+                    }
+
+                    nlohmann::json resp = {
+                        {"jsonrpc", "2.0"},
+                        {"id", reqId},
+                        {"result", {
+                            {"content", nlohmann::json::array({
+                                {{"type", "text"}, {"text", payload.dump()}}
+                            })},
+                            {"isError", isError}
+                        }}
+                    };
+                    std::string respStr = resp.dump() + "\n";
+                    ssize_t w = ::write(fd, respStr.data(), respStr.size());
+                    (void)w;
+                }
+            }
+        });
+
+        nlohmann::json reg = {
+            {"jsonrpc", "2.0"},
+            {"id", regId},
+            {"method", "gateway/register"},
+            {"params", {
+                {"subsystem", "octibot"},
+                {"display_name", "OCTI Robot (" + host.shortName + ")"},
+                {"short_name", host.shortName},
+                {"web_port", 18880 + regId},
+                {"priority", 35},
+                {"tools", {
+                    {{"name", "octibot_get_status"}, {"description", "status"}, {"inputSchema", {{"type", "object"}}}},
+                    {{"name", "octibot_get_lobby"}, {"description", "lobby"}, {"inputSchema", {{"type", "object"}}}},
+                    {{"name", "octibot_analyze_position"}, {"description", "analyze"}, {"inputSchema", {{"type", "object"}}}}
+                }}
+            }}
+        };
+        std::string regStr = reg.dump() + "\n";
+        assert(::write(fd, regStr.data(), regStr.size()) == (ssize_t)regStr.size());
+    };
+
+    MockOctiHost marlin{"marlin", "octibot-helper", {"octibot-helper", "octibot-cc-ab1", "octibot-cc-resnet1"}};
+    MockOctiHost n1Pro{"n1-655-pro", "octibot-cc-resnet3", {"octibot-cc-resnet3", "octibot-cc-xfm3"}};
+    MockOctiHost n1Devkit{"n1-655-devkit", "octibot-cc-resnet4", {"octibot-cc-resnet4", "octibot-cc-xfm4"}};
+
+    // Register marlin first, then n1Pro, then n1Devkit so n1Devkit has highest clientId
+    startMockHost(marlin, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    startMockHost(n1Pro, 2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    startMockHost(n1Devkit, 3);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    auto parseMcpText = [](const nlohmann::json& res) -> nlohmann::json {
+        assert(res.is_object() && res.contains("content") && res["content"].is_array() && !res["content"].empty());
+        return nlohmann::json::parse(res["content"][0]["text"].get<std::string>());
+    };
+
+    // 5a. Default / omitted bot_handle must prefer octibot-helper (marlin), never hijacked by newer N1-655 clients
+    {
+        nlohmann::json res;
+        std::string err;
+        assert(gateway.callTool("octibot_get_status", nlohmann::json::object(), res, err, 3000));
+        auto payload = parseMcpText(res);
+        assert(payload.value("host", "") == "marlin");
+        assert(payload.value("handle", "") == "octibot-helper");
+        assert(n1Pro.callCount.load() == 0);
+        assert(n1Devkit.callCount.load() == 0);
+        std::cout << "  [PASS] 5a. Omitted bot_handle deterministically routes to octibot-helper." << std::endl;
+    }
+
+    // 5b. Targeted bot_handle matching shortName (exact & suffix) routes directly on first attempt
+    {
+        nlohmann::json res;
+        std::string err;
+        int marlinBefore = marlin.callCount.load();
+        assert(gateway.callTool("octibot_get_status", {{"bot_handle", "@octibot-cc-resnet3"}}, res, err, 3000));
+        auto payload = parseMcpText(res);
+        assert(payload.value("ok", false) == true);
+        assert(payload.value("host", "") == "n1-655-pro");
+        assert(payload.value("handle", "") == "octibot-cc-resnet3");
+        assert(marlin.callCount.load() == marlinBefore);
+
+        res.clear();
+        assert(gateway.callTool("octibot_analyze_position", {{"bot_handle", "resnet4"}}, res, err, 3000));
+        payload = parseMcpText(res);
+        assert(payload.value("ok", false) == true);
+        assert(payload.value("host", "") == "n1-655-devkit");
+        assert(payload.value("handle", "") == "octibot-cc-resnet4");
+        assert(marlin.callCount.load() == marlinBefore);
+        std::cout << "  [PASS] 5b. Targeted bot_handle (exact & suffix) reorders candidates and hits matching host first." << std::endl;
+    }
+
+    // 5c. Secondary in-process bot (octibot-cc-xfm3 / xfm4) continues past "is not active in this process"
+    {
+        nlohmann::json res;
+        std::string err;
+        assert(gateway.callTool("octibot_get_status", {{"bot_handle", "octibot-cc-xfm3"}}, res, err, 3000));
+        auto payload = parseMcpText(res);
+        assert(payload.value("ok", false) == true);
+        assert(payload.value("host", "") == "n1-655-pro");
+        assert(payload.value("handle", "") == "octibot-cc-xfm3");
+
+        res.clear();
+        assert(gateway.callTool("octibot_analyze_position", {{"bot_handle", "@xfm4"}}, res, err, 3000));
+        payload = parseMcpText(res);
+        assert(payload.value("ok", false) == true);
+        assert(payload.value("host", "") == "n1-655-devkit");
+        assert(payload.value("handle", "") == "octibot-cc-xfm4");
+        std::cout << "  [PASS] 5c. Secondary in-process bot falls through 'not active in this process' to owning host." << std::endl;
+    }
+
+    // 5d. Fleet-wide status (bot_handle="all" and "*") merges and deduplicates all hosts
+    {
+        nlohmann::json res;
+        std::string err;
+        assert(gateway.callTool("octibot_get_status", {{"bot_handle", "all"}}, res, err, 3000));
+        auto payload = parseMcpText(res);
+        assert(payload.value("ok", false) == true);
+        assert(payload.contains("in_process_bots") && payload["in_process_bots"].is_array());
+        assert(payload["in_process_bots"].size() == 7);
+        assert(payload.contains("bots") && payload["bots"].is_array());
+        assert(payload["bots"].size() == 7);
+        std::cout << "  [PASS] 5d. Fleet-wide octibot_get_status(bot_handle='all') merged 7 bots across 3 hosts." << std::endl;
+    }
+
+    for (auto* h : {&marlin, &n1Pro, &n1Devkit}) {
+        h->running.store(false);
+        ::close(h->fd);
+        if (h->worker.joinable()) h->worker.join();
+    }
+    gateway.stop();
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "Running aimon TcpGateway Timeout Tests" << std::endl;
@@ -688,6 +948,7 @@ int main() {
     testTcpGatewayTimeoutExecution();
     testMonitorDeduplicationUnregisterAndTtl();
     testCapabilityRankedMultiClientRouting();
+    testOctibotMultiHostRouting();
 
     std::cout << "\nALL VERIFICATION TESTS PASSED SUCCESSFULLY." << std::endl;
     return 0;

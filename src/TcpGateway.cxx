@@ -19,9 +19,125 @@
 #include <sstream>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <map>
+#include <set>
 
 namespace aimon {
+
+namespace {
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string extractNormalizedBotHandle(const nlohmann::json& arguments) {
+    if (!arguments.is_object() || !arguments.contains("bot_handle") ||
+        !arguments["bot_handle"].is_string()) {
+        return "";
+    }
+    std::string raw = arguments["bot_handle"].get<std::string>();
+    while (!raw.empty() &&
+           (raw.front() == ' ' || raw.front() == '\t' ||
+            raw.front() == '\r' || raw.front() == '\n' || raw.front() == '@')) {
+        raw.erase(raw.begin());
+    }
+    while (!raw.empty() &&
+           (raw.back() == ' ' || raw.back() == '\t' ||
+            raw.back() == '\r' || raw.back() == '\n')) {
+        raw.pop_back();
+    }
+    return toLowerAscii(raw);
+}
+
+int getDefaultOctibotShortNameRank(const std::string& shortNameLower) {
+    if (shortNameLower == "octibot-helper") {
+        return 0;
+    }
+    if (shortNameLower == "octibot-cc-ab1") {
+        return 1;
+    }
+    return 2;
+}
+
+int getTargetedOctibotShortNameRank(const std::string& shortNameLower,
+                                    const std::string& botHandleLower) {
+    if (shortNameLower.empty() || botHandleLower.empty()) {
+        return 2;
+    }
+    if (shortNameLower == botHandleLower) {
+        return 0;
+    }
+    if (shortNameLower.size() > botHandleLower.size() &&
+        shortNameLower.compare(shortNameLower.size() - botHandleLower.size(),
+                               botHandleLower.size(), botHandleLower) == 0 &&
+        shortNameLower[shortNameLower.size() - botHandleLower.size() - 1] == '-') {
+        return 1;
+    }
+    if (botHandleLower.size() > shortNameLower.size() &&
+        botHandleLower.compare(botHandleLower.size() - shortNameLower.size(),
+                               shortNameLower.size(), shortNameLower) == 0 &&
+        botHandleLower[botHandleLower.size() - shortNameLower.size() - 1] == '-') {
+        return 1;
+    }
+    return 2;
+}
+
+bool isBotNotActiveInProcessResponse(const PendingCall& pending) {
+    static const std::string kNeedle = "not active in this process";
+    if (!pending.errorMessage.empty() &&
+        toLowerAscii(pending.errorMessage).find(kNeedle) != std::string::npos) {
+        return true;
+    }
+    if (pending.response.contains("error") && !pending.response["error"].is_null() &&
+        toLowerAscii(pending.response["error"].dump()).find(kNeedle) != std::string::npos) {
+        return true;
+    }
+    if (pending.response.contains("result") &&
+        toLowerAscii(pending.response["result"].dump()).find(kNeedle) != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool extractOctibotStatusPayload(const nlohmann::json& resultJson,
+                                 nlohmann::json& outPayload,
+                                 bool& outWrappedInContent) {
+    if (resultJson.is_object() &&
+        resultJson.contains("content") &&
+        resultJson["content"].is_array() &&
+        !resultJson["content"].empty()) {
+        for (const auto& item : resultJson["content"]) {
+            if (item.is_object() && item.contains("text") && item["text"].is_string()) {
+                auto parsed = nlohmann::json::parse(item["text"].get<std::string>(), nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) {
+                    outPayload = std::move(parsed);
+                    outWrappedInContent = true;
+                    return true;
+                }
+            }
+        }
+    }
+    if (resultJson.is_object()) {
+        outPayload = resultJson;
+        outWrappedInContent = false;
+        return true;
+    }
+    if (resultJson.is_string()) {
+        auto parsed = nlohmann::json::parse(resultJson.get<std::string>(), nullptr, false);
+        if (!parsed.is_discarded() && parsed.is_object()) {
+            outPayload = std::move(parsed);
+            outWrappedInContent = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // anonymous namespace
 
 TcpGateway::TcpGateway(DynamicToolRegistry& registry,
                        ToolsChangedCallback onToolsChanged)
@@ -573,7 +689,248 @@ bool TcpGateway::callTool(const std::string& toolName,
         return false;
     }
 
+    const bool isOctibotTool = (toolName.rfind("octibot_", 0) == 0);
+    const std::string botHandle = isOctibotTool ? extractNormalizedBotHandle(arguments) : "";
+    const bool isOctibotFleetStatus =
+        (isOctibotTool && toolName == "octibot_get_status" &&
+         (botHandle == "all" || botHandle == "*"));
+    const bool isOctibotTargeted =
+        (isOctibotTool && !botHandle.empty() && !isOctibotFleetStatus);
+
+    struct ClientRoutingInfo {
+        std::string shortNameLower;
+        std::string subsystemLower;
+        std::string peerIp;
+    };
+    std::map<int, ClientRoutingInfo> clientInfoMap;
+
+    if (isOctibotTool && candidates.size() > 1) {
+        {
+            std::lock_guard<std::mutex> lock(_clientsMutex);
+            for (const auto& cand : candidates) {
+                auto it = _clients.find(cand.clientId);
+                if (it != _clients.end() && it->second) {
+                    ClientRoutingInfo info;
+                    info.shortNameLower = toLowerAscii(it->second->shortName);
+                    info.subsystemLower = toLowerAscii(it->second->subsystem);
+                    std::string peerIp = it->second->remoteAddress;
+                    size_t colon = peerIp.rfind(':');
+                    if (colon != std::string::npos) {
+                        peerIp = peerIp.substr(0, colon);
+                    }
+                    info.peerIp = peerIp;
+                    clientInfoMap[cand.clientId] = std::move(info);
+                }
+            }
+        }
+
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [&](const DynamicTool& a, const DynamicTool& b) {
+            const std::string shortA = clientInfoMap[a.clientId].shortNameLower;
+            const std::string shortB = clientInfoMap[b.clientId].shortNameLower;
+
+            if (isOctibotTargeted) {
+                int matchA = getTargetedOctibotShortNameRank(shortA, botHandle);
+                int matchB = getTargetedOctibotShortNameRank(shortB, botHandle);
+                if (matchA != matchB) {
+                    return matchA < matchB;
+                }
+            }
+
+            int defA = getDefaultOctibotShortNameRank(shortA);
+            int defB = getDefaultOctibotShortNameRank(shortB);
+            if (defA != defB) {
+                return defA < defB;
+            }
+            if (a.capabilityScore != b.capabilityScore) {
+                return a.capabilityScore > b.capabilityScore;
+            }
+            return a.clientId > b.clientId;
+        });
+    }
+
+    if (isOctibotFleetStatus && candidates.size() > 1) {
+        bool anyClientAttempted = false;
+        bool anySuccess = false;
+        bool anyWrappedInContent = false;
+        bool allOk = true;
+        nlohmann::json basePayload = nlohmann::json::object();
+        nlohmann::json mergedBots = nlohmann::json::array();
+        std::set<std::string> seenHandlesLower;
+        std::set<std::string> queriedHostShortKeys;
+        std::string lastError;
+
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const auto& cand = candidates[i];
+            std::shared_ptr<ClientConnection> client;
+            {
+                std::lock_guard<std::mutex> lock(_clientsMutex);
+                auto it = _clients.find(cand.clientId);
+                if (it != _clients.end()) {
+                    client = it->second;
+                }
+            }
+
+            if (!client || !client->active.load() || client->socketFd < 0) {
+                continue;
+            }
+
+            const auto& cInfo = clientInfoMap[cand.clientId];
+            std::string hostShortKey;
+            if (!cInfo.shortNameLower.empty() && cInfo.shortNameLower != cInfo.subsystemLower) {
+                hostShortKey = cInfo.peerIp + "/" + cInfo.shortNameLower;
+                if (queriedHostShortKeys.count(hostShortKey) > 0) {
+                    continue;
+                }
+            }
+
+            anyClientAttempted = true;
+            std::string reqId = "aimon-gw-" + std::to_string(_nextRequestId.fetch_add(1));
+            auto pending = std::make_shared<PendingCall>();
+            pending->reqId = reqId;
+            pending->clientId = client->clientId;
+
+            {
+                std::lock_guard<std::mutex> lock(_pendingMutex);
+                _pendingCalls[reqId] = pending;
+            }
+
+            nlohmann::json reqJson = {
+                {"jsonrpc", "2.0"},
+                {"id", reqId},
+                {"method", "tools/call"},
+                {"params", {
+                    {"name", toolName},
+                    {"arguments", arguments.is_object() ? arguments : nlohmann::json::object()}
+                }}
+            };
+
+            if (!sendLine(client->socketFd, reqJson.dump())) {
+                {
+                    std::lock_guard<std::mutex> lock(_pendingMutex);
+                    _pendingCalls.erase(reqId);
+                }
+                lastError = "Failed to send request to subsystem '" + client->subsystem + "'";
+                continue;
+            }
+
+            std::unique_lock<std::mutex> lock(pending->mutex);
+            bool received = pending->cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+                return pending->completed;
+            });
+
+            {
+                std::lock_guard<std::mutex> pLock(_pendingMutex);
+                _pendingCalls.erase(reqId);
+            }
+
+            if (!received) {
+                lastError = "Timed out waiting for subsystem '" + client->subsystem + "'";
+                continue;
+            }
+            if (!pending->errorMessage.empty()) {
+                lastError = pending->errorMessage;
+                continue;
+            }
+            if (pending->response.contains("error") && !pending->response["error"].is_null()) {
+                lastError = pending->response["error"].dump();
+                continue;
+            }
+            if (!pending->response.contains("result")) {
+                lastError = "Malformed response from subsystem '" + client->subsystem + "'";
+                continue;
+            }
+
+            nlohmann::json payload;
+            bool wrapped = false;
+            if (!extractOctibotStatusPayload(pending->response["result"], payload, wrapped)) {
+                continue;
+            }
+
+            anySuccess = true;
+            if (wrapped) {
+                anyWrappedInContent = true;
+            }
+            if (!hostShortKey.empty()) {
+                queriedHostShortKeys.insert(hostShortKey);
+            }
+            if (basePayload.empty()) {
+                basePayload = payload;
+            }
+            if (payload.contains("ok") && payload["ok"].is_boolean() && !payload["ok"].get<bool>()) {
+                allOk = false;
+            }
+
+            auto appendBotArray = [&](const nlohmann::json& arr) {
+                if (!arr.is_array()) return;
+                for (const auto& botObj : arr) {
+                    if (!botObj.is_object()) continue;
+                    std::string h = toLowerAscii(botObj.value("handle", ""));
+                    while (!h.empty() && h.front() == '@') {
+                        h.erase(h.begin());
+                    }
+                    if (!h.empty() && seenHandlesLower.insert(h).second) {
+                        mergedBots.push_back(botObj);
+                        if (botObj.contains("ok") && botObj["ok"].is_boolean() &&
+                            !botObj["ok"].get<bool>()) {
+                            allOk = false;
+                        }
+                    }
+                }
+            };
+
+            bool hadBotArray = false;
+            if (payload.contains("in_process_bots") && payload["in_process_bots"].is_array()) {
+                appendBotArray(payload["in_process_bots"]);
+                hadBotArray = true;
+            }
+            if (payload.contains("bots") && payload["bots"].is_array()) {
+                appendBotArray(payload["bots"]);
+                hadBotArray = true;
+            }
+            if (!hadBotArray && payload.contains("handle") && payload["handle"].is_string()) {
+                std::string h = toLowerAscii(payload["handle"].get<std::string>());
+                while (!h.empty() && h.front() == '@') {
+                    h.erase(h.begin());
+                }
+                if (!h.empty() && seenHandlesLower.insert(h).second) {
+                    mergedBots.push_back(payload);
+                }
+            }
+        }
+
+        if (anySuccess) {
+            basePayload["ok"] = allOk;
+            basePayload["in_process_bots"] = mergedBots;
+            basePayload["bots"] = mergedBots;
+            if (anyWrappedInContent) {
+                outResult = {
+                    {"content", nlohmann::json::array({
+                        {
+                            {"type", "text"},
+                            {"text", basePayload.dump(2)}
+                        }
+                    })},
+                    {"isError", false}
+                };
+            } else {
+                outResult = basePayload;
+            }
+            return true;
+        }
+
+        if (!anyClientAttempted) {
+            outErrorMessage = "Subsystem host for tool '" + toolName + "' is offline";
+        } else {
+            outErrorMessage = lastError.empty()
+                ? ("Malformed response from subsystem for tool '" + toolName + "'")
+                : lastError;
+        }
+        return false;
+    }
+
     bool anyClientAttempted = false;
+    std::shared_ptr<PendingCall> lastNotActivePending;
 
     for (size_t i = 0; i < candidates.size(); ++i) {
         const auto& cand = candidates[i];
@@ -645,6 +1002,12 @@ bool TcpGateway::callTool(const std::string& toolName,
             continue;
         }
 
+        if (isOctibotTool && (i + 1 < candidates.size()) &&
+            isBotNotActiveInProcessResponse(*pending)) {
+            lastNotActivePending = pending;
+            continue;
+        }
+
         if (!pending->errorMessage.empty()) {
             outErrorMessage = pending->errorMessage;
             return false;
@@ -664,6 +1027,22 @@ bool TcpGateway::callTool(const std::string& toolName,
         return false;
     }
 
+    if (lastNotActivePending) {
+        if (!lastNotActivePending->errorMessage.empty()) {
+            outErrorMessage = lastNotActivePending->errorMessage;
+            return false;
+        }
+        if (lastNotActivePending->response.contains("error") &&
+            !lastNotActivePending->response["error"].is_null()) {
+            outErrorMessage = lastNotActivePending->response["error"].dump();
+            return false;
+        }
+        if (lastNotActivePending->response.contains("result")) {
+            outResult = lastNotActivePending->response["result"];
+            return true;
+        }
+    }
+
     if (!anyClientAttempted) {
         outErrorMessage = "Subsystem host for tool '" + toolName + "' is offline";
     }
@@ -676,6 +1055,30 @@ bool TcpGateway::getBestToolProvider(const std::string& toolName,
                                      nlohmann::json* outClientCapabilities) const {
     auto candidates = _registry.getToolCandidates(toolName);
     std::lock_guard<std::mutex> lock(_clientsMutex);
+    if (toolName.rfind("octibot_", 0) == 0 && candidates.size() > 1) {
+        std::stable_sort(candidates.begin(), candidates.end(),
+                         [this](const DynamicTool& a, const DynamicTool& b) {
+            std::string shortA;
+            std::string shortB;
+            auto itA = _clients.find(a.clientId);
+            if (itA != _clients.end() && itA->second) {
+                shortA = toLowerAscii(itA->second->shortName);
+            }
+            auto itB = _clients.find(b.clientId);
+            if (itB != _clients.end() && itB->second) {
+                shortB = toLowerAscii(itB->second->shortName);
+            }
+            int defA = getDefaultOctibotShortNameRank(shortA);
+            int defB = getDefaultOctibotShortNameRank(shortB);
+            if (defA != defB) {
+                return defA < defB;
+            }
+            if (a.capabilityScore != b.capabilityScore) {
+                return a.capabilityScore > b.capabilityScore;
+            }
+            return a.clientId > b.clientId;
+        });
+    }
     for (const auto& cand : candidates) {
         auto it = _clients.find(cand.clientId);
         if (it != _clients.end() && it->second && it->second->active.load() && it->second->socketFd >= 0) {

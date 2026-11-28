@@ -360,6 +360,15 @@ TEST(InsightEngineGroup, SchemaPermissionsAndFullPipeline) {
     }
 
     // 3. Seed Claude JSONL transcript
+    std::string recentDayPrefix;
+    {
+        time_t rTime = static_cast<time_t>(recentTs);
+        struct tm rTm;
+        gmtime_r(&rTime, &rTm);
+        char dateBuf[32];
+        std::strftime(dateBuf, sizeof(dateBuf), "%Y-%m-%d", &rTm);
+        recentDayPrefix = dateBuf;
+    }
     {
         std::string jsonlPath = claudeDir + "/projects/-workspace-aimon/sess_bad.jsonl";
         std::ofstream out(jsonlPath);
@@ -367,11 +376,11 @@ TEST(InsightEngineGroup, SchemaPermissionsAndFullPipeline) {
             std::string promptText = (i < 4)
                 ? "fix it\\nerror: foo.cxx:10:4: undeclared\\nerror: bar.cxx:12:1: fail"
                 : "fix it";
-            out << "{\"type\":\"user\",\"sessionId\":\"sess_bad\",\"timestamp\":\"2026-10-14T04:00:0" << i << "Z\","
+            out << "{\"type\":\"user\",\"sessionId\":\"sess_bad\",\"timestamp\":\"" << recentDayPrefix << "T04:00:0" << i << "Z\","
                 << "\"message\":{\"role\":\"user\",\"content\":\"" << promptText << "\"}}\n";
             const char* toolName = (i == 4) ? "Read" : "Edit";
             out << "{\"type\":\"assistant\",\"sessionId\":\"sess_bad\",\"requestId\":\"r_bad_" << i << "\","
-                << "\"timestamp\":\"2026-10-14T04:00:1" << i << "Z\","
+                << "\"timestamp\":\"" << recentDayPrefix << "T04:00:1" << i << "Z\","
                 << "\"message\":{\"id\":\"m_bad_" << i << "\",\"model\":\"claude-opus-5-5\","
                 << "\"content\":[{\"type\":\"tool_use\",\"name\":\"" << toolName << "\",\"input\":{\"file_path\":\"/workspace/aimon/src/Foo.cxx\"}}],"
                 << "\"usage\":{\"input_tokens\":12000,\"output_tokens\":1500,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":8000}}}\n";
@@ -405,8 +414,8 @@ TEST(InsightEngineGroup, SchemaPermissionsAndFullPipeline) {
 
         std::string agyTrans = agyRoot + "/brain/360883b4-dc2a-4ed4-99d4-c8fe55808c4d/.system_generated/logs/transcript.jsonl";
         std::ofstream tout(agyTrans);
-        tout << "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-10-14T04:00:00Z\",\"content\":\"fix it\"}\n";
-        tout << "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-14T04:00:05Z\",\"tool_calls\":[{\"name\":\"replace_file_content\"}]}\n";
+        tout << "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"" << recentDayPrefix << "T04:00:00Z\",\"content\":\"fix it\"}\n";
+        tout << "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"" << recentDayPrefix << "T04:00:05Z\",\"tool_calls\":[{\"name\":\"replace_file_content\"}]}\n";
 
         std::string sumDbPath = agyRoot + "/conversation_summaries.db";
         sqlite3* sdb = nullptr;
