@@ -33,6 +33,9 @@ public:
     void setInsightEngine(InsightEngine* engine) { _insightEngine = engine; }
     void setEdaBridge(EdaBridge* edaBridge) { _edaBridge = edaBridge; }
     EdaBridge* getEdaBridge() const { return _edaBridge; }
+    void setAntigravityRecoveryCallback(std::function<void()> cb) {
+        _onRecoverAntigravity = std::move(cb);
+    }
     void setNotificationBroadcaster(std::function<void(const std::string&)> broadcaster) {
         _notificationBroadcaster = broadcaster;
     }
@@ -61,6 +64,7 @@ private:
     InsightEngine* _insightEngine = nullptr;
     EdaBridge* _edaBridge = nullptr;
     std::function<void(const std::string&)> _notificationBroadcaster;
+    std::function<void()> _onRecoverAntigravity;
     std::string _defaultProfile = "all";
 };
 

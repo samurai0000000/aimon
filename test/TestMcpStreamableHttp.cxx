@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include <nlohmann/json.hpp>
 
 #include "AgentTelemetryDb.hxx"
+#include "AntigravityCollector.hxx"
 #include "DynamicToolRegistry.hxx"
 #include "HistoryStore.hxx"
 #include "McpServer.hxx"
@@ -374,6 +376,60 @@ TEST(McpStreamableHttp_Protocol, PostSseAutodetection) {
     CHECK_TRUE(res2 != nullptr);
     LONGS_EQUAL(202, res2->status);
     CHECK_TRUE(res2->body.empty());
+
+    // 3. Standalone GET /sse with Mcp-Session-Id (no Mcp-Protocol-Version header)
+    //    must stay in Streamable HTTP mode (: keepalive, NEVER event: endpoint)
+    //    and closing the GET stream must NOT destroy the Streamable HTTP session.
+    std::string sessionId = res1->get_header_value("Mcp-Session-Id");
+    CHECK_FALSE(sessionId.empty());
+
+    std::mutex sseMutex;
+    std::condition_variable sseCv;
+    std::string ssePayload;
+    std::atomic<bool> gotKeepalive{false};
+    std::atomic<bool> stopStream{false};
+
+    std::thread reader([&]() {
+        httplib::Client sseCli("127.0.0.1", _port);
+        sseCli.set_read_timeout(5);
+        httplib::Headers h = {
+            {"Accept", "text/event-stream"},
+            {"Mcp-Session-Id", sessionId}
+        };
+        sseCli.Get("/sse", h, [&](const char* data, size_t len) {
+            {
+                std::lock_guard<std::mutex> lk(sseMutex);
+                ssePayload.append(data, len);
+                if (ssePayload.find(": keepalive") != std::string::npos) {
+                    gotKeepalive = true;
+                }
+            }
+            sseCv.notify_all();
+            return !stopStream.load();
+        });
+    });
+
+    {
+        std::unique_lock<std::mutex> lk(sseMutex);
+        sseCv.wait_for(lk, std::chrono::seconds(5), [&]() {
+            return gotKeepalive.load();
+        });
+    }
+    CHECK_TRUE_TEXT(gotKeepalive.load(), "GET /sse with Mcp-Session-Id must emit : keepalive");
+    CHECK_EQUAL_TEXT(std::string::npos, ssePayload.find("event: endpoint"),
+                     "GET /sse for Streamable HTTP session must NEVER emit event: endpoint");
+
+    stopStream = true;
+    if (reader.joinable()) {
+        reader.join();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Session must remain registered after standalone SSE stream disconnects
+    httplib::Headers hDel = {{"Mcp-Session-Id", sessionId}};
+    auto resDel = cli.Delete("/sse", hDel);
+    CHECK_TRUE(resDel != nullptr);
+    LONGS_EQUAL(204, resDel->status);
 }
 
 TEST(McpStreamableHttp_Protocol, CorsPreflight) {
@@ -758,6 +814,206 @@ TEST(McpStreamableHttp_SessionLifecycle, IdleReaperAndMaxSessionCap) {
     size_t activeCount = _webServer->getActiveMcpSessionCount();
     CHECK_TRUE(activeCount <= WebServer::MAX_MCP_SESSIONS);
     LONGS_EQUAL(WebServer::MAX_MCP_SESSIONS, activeCount);
+}
+
+TEST(McpStreamableHttp_SessionLifecycle, ActiveSseStreamProtectedFromIdleReaper) {
+    _webServer->reapIdleMcpSessions(std::chrono::seconds(0));
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::string legacySessionId;
+    std::atomic<bool> connected{false};
+    std::atomic<bool> stopStream{false};
+
+    std::thread reader([&]() {
+        httplib::Client sseCli("127.0.0.1", _port);
+        sseCli.set_read_timeout(10);
+        httplib::Headers h = {{"Accept", "text/event-stream"}};
+        std::string buf;
+        sseCli.Get("/sse", h, [&](const char* data, size_t len) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                buf.append(data, len);
+                const std::string prefix = "event: endpoint\ndata: /message?sessionId=";
+                size_t p = buf.find(prefix);
+                if (!connected.load() && p != std::string::npos) {
+                    size_t start = p + prefix.size();
+                    size_t end = buf.find_first_of("&\r\n", start);
+                    if (end != std::string::npos) {
+                        legacySessionId = buf.substr(start, end - start);
+                        connected = true;
+                    }
+                }
+            }
+            cv.notify_all();
+            return !stopStream.load();
+        });
+    });
+
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(5), [&]() { return connected.load(); });
+    }
+    CHECK_TRUE(connected.load());
+    CHECK_FALSE(legacySessionId.empty());
+
+    // Create a detached session with no active SSE stream
+    auto detached = _webServer->createMcpSession("detached_idle", true);
+    CHECK_TRUE(detached != nullptr);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+
+    // Reaper with maxIdle = 1s must reap the detached session while preserving the active SSE session
+    size_t reaped = _webServer->reapIdleMcpSessions(std::chrono::seconds(1));
+    LONGS_EQUAL(1, reaped);
+    LONGS_EQUAL(1, _webServer->getActiveMcpSessionCount());
+
+    stopStream = true;
+    _webServer->terminateMcpSession(legacySessionId);
+    if (reader.joinable()) {
+        reader.join();
+    }
+}
+
+TEST(McpStreamableHttp_SessionLifecycle, AntigravityDiscoveryIgnoresStaleEnvAndPrunesDeadPorts) {
+    httplib::Server mockLs;
+    const std::string expectedCsrf = "fresh-unit-test-csrf-token";
+
+    mockLs.Post("/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                [&](const httplib::Request& req, httplib::Response& res) {
+                    if (req.get_header_value("x-codeium-csrf-token") != expectedCsrf) {
+                        res.status = 403;
+                        res.set_content("{\"error\":\"bad csrf\"}", "application/json");
+                        return;
+                    }
+                    json body = {
+                        {"userStatus", {
+                            {"planStatus", {
+                                {"availablePromptCredits", 500},
+                                {"availableFlowCredits", 100},
+                                {"planInfo", {
+                                    {"planName", "Pro"},
+                                    {"monthlyPromptCredits", 50000},
+                                    {"monthlyFlowCredits", 150000}
+                                }}
+                            }}
+                        }}
+                    };
+                    res.set_content(body.dump(), "application/json");
+                });
+
+    mockLs.Post("/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+                [&](const httplib::Request& req, httplib::Response& res) {
+                    if (req.get_header_value("x-codeium-csrf-token") != expectedCsrf) {
+                        res.status = 403;
+                        return;
+                    }
+                    json body = {
+                        {"response", {
+                            {"groups", json::array({
+                                {
+                                    {"displayName", "Gemini Models"},
+                                    {"buckets", json::array({
+                                        {
+                                            {"bucketId", "gemini-weekly"},
+                                            {"displayName", "Weekly Limit Remaining"},
+                                            {"window", "weekly"},
+                                            {"remainingFraction", 0.91},
+                                            {"resetTime", "2027-01-03T00:00:00Z"}
+                                        }
+                                    })}
+                                }
+                            })}
+                        }}
+                    };
+                    res.set_content(body.dump(), "application/json");
+                });
+
+    int lsPort = mockLs.bind_to_any_port("127.0.0.1");
+    CHECK_TRUE(lsPort > 0);
+    std::thread lsThread([&]() { mockLs.listen_after_bind(); });
+
+    // Pick a guaranteed closed loopback port by binding & closing an ephemeral socket
+    int closedPort = 0;
+    {
+        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK_TRUE(sfd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK_EQUAL(0, ::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
+        socklen_t alen = sizeof(addr);
+        CHECK_EQUAL(0, ::getsockname(sfd, reinterpret_cast<sockaddr*>(&addr), &alen));
+        closedPort = ntohs(addr.sin_port);
+        ::close(sfd);
+    }
+    CHECK_TRUE(closedPort > 0);
+
+    std::string epPath = _ws + "/agy_ls_endpoints.json";
+    {
+        json epJson = {
+            {"endpoints", {
+                {std::to_string(closedPort), {
+                    {"port", closedPort},
+                    {"ls_address", "localhost:" + std::to_string(closedPort)},
+                    {"csrf_token", "stale-dead-token"},
+                    {"updated_at", 1000}
+                }},
+                {std::to_string(lsPort), {
+                    {"port", lsPort},
+                    {"ls_address", "localhost:" + std::to_string(lsPort)},
+                    {"csrf_token", expectedCsrf},
+                    {"updated_at", static_cast<int64_t>(std::time(nullptr))}
+                }}
+            }}
+        };
+        std::ofstream ofs(epPath);
+        ofs << epJson.dump(2);
+    }
+
+    const char* origEp = std::getenv("AIMON_AGY_ENDPOINTS_FILE");
+    const char* origLs = std::getenv("ANTIGRAVITY_LS_ADDRESS");
+    const char* origCsrf = std::getenv("ANTIGRAVITY_CSRF_TOKEN");
+    std::string savedEp = origEp ? origEp : "";
+    std::string savedLs = origLs ? origLs : "";
+    std::string savedCsrf = origCsrf ? origCsrf : "";
+
+    ::setenv("AIMON_AGY_ENDPOINTS_FILE", epPath.c_str(), 1);
+    std::string deadAddr = "localhost:" + std::to_string(closedPort);
+    ::setenv("ANTIGRAVITY_LS_ADDRESS", deadAddr.c_str(), 1);
+    ::setenv("ANTIGRAVITY_CSRF_TOKEN", "stale-dead-token", 1);
+
+    AntigravityConfig agCfg;
+    agCfg.autoDiscover = true;
+    agCfg.port = 0;
+    agCfg.csrfToken = "stale-config-token";
+
+    AntigravityCollector collector(agCfg);
+    AntigravityStatus st = collector.fetchStatus();
+
+    if (!savedEp.empty()) ::setenv("AIMON_AGY_ENDPOINTS_FILE", savedEp.c_str(), 1);
+    else ::unsetenv("AIMON_AGY_ENDPOINTS_FILE");
+    if (!savedLs.empty()) ::setenv("ANTIGRAVITY_LS_ADDRESS", savedLs.c_str(), 1);
+    else ::unsetenv("ANTIGRAVITY_LS_ADDRESS");
+    if (!savedCsrf.empty()) ::setenv("ANTIGRAVITY_CSRF_TOKEN", savedCsrf.c_str(), 1);
+    else ::unsetenv("ANTIGRAVITY_CSRF_TOKEN");
+
+    mockLs.stop();
+    if (lsThread.joinable()) {
+        lsThread.join();
+    }
+
+    CHECK_TRUE_TEXT(st.isRunning, st.errorMessage.c_str());
+    CHECK_EQUAL("Pro", st.planTier);
+    LONGS_EQUAL(1, st.quotaGroups.size());
+
+    // Dead closedPort entry must have been pruned from agy_ls_endpoints.json
+    std::ifstream ifs(epPath);
+    json afterJson = json::parse(ifs, nullptr, false);
+    CHECK_FALSE(afterJson.is_discarded());
+    CHECK_FALSE(afterJson["endpoints"].contains(std::to_string(closedPort)));
+    CHECK_TRUE(afterJson["endpoints"].contains(std::to_string(lsPort)));
 }
 
 /*

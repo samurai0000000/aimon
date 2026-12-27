@@ -1050,6 +1050,14 @@ nlohmann::json McpServer::handleToolsCall(const nlohmann::json& id, const nlohma
     }
 
     AggregateStatus current = _stateStore.getStatus();
+    if (!current.antigravity.isRunning && _onRecoverAntigravity &&
+        (toolName == "check_antigravity_quota" || toolName == "get_combined_ai_status")) {
+        try {
+            _onRecoverAntigravity();
+            current = _stateStore.getStatus();
+        } catch (...) {
+        }
+    }
     std::string contentText;
 
     if (toolName == "check_antigravity_quota") {

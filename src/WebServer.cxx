@@ -5418,6 +5418,13 @@ void WebServer::setupRoutes() {
 
     _server->Get("/api/status", [this](const httplib::Request&, httplib::Response& res) {
         AggregateStatus st = _stateStore.getStatus();
+        if (!st.antigravity.isRunning && _onRecoverAntigravity) {
+            try {
+                _onRecoverAntigravity();
+                st = _stateStore.getStatus();
+            } catch (...) {
+            }
+        }
         if (_edaBridge) {
             st.eda = _edaBridge->getStatus();
         }
@@ -10839,7 +10846,10 @@ void WebServer::setupRoutes() {
             return;
         }
 
+        bool hasMcpSessionHeader =
+            req.has_header("Mcp-Session-Id") || req.has_header("mcp-session-id");
         bool isStreamable = forceStreamable ||
+            hasMcpSessionHeader ||
             (req.has_param("transport") && req.get_param_value("transport") == "streamable") ||
             (req.has_header("Mcp-Protocol-Version") && req.get_header_value("Mcp-Protocol-Version") == "2025-03-26");
 
@@ -10853,14 +10863,66 @@ void WebServer::setupRoutes() {
                 session->touch();
                 if (isStreamable) {
                     session->isStreamableHttp = true;
+                } else if (session->isStreamableHttp) {
+                    isStreamable = true;
                 }
                 session->closed.store(false);
             }
         }
 
         if (!session) {
-            session = createMcpSession(profile, isStreamable, req.remote_addr);
-            sessionId = session->id;
+            if (isStreamable && !sessionId.empty()) {
+                reapIdleMcpSessions();
+                {
+                    std::lock_guard<std::mutex> lock(_sessionsMutex);
+                    auto existingIt = _sseSessions.find(sessionId);
+                    if (existingIt != _sseSessions.end()) {
+                        session = existingIt->second;
+                        session->isStreamableHttp = true;
+                        session->closed.store(false);
+                        session->touch();
+                    } else {
+                        if (_sseSessions.size() >= MAX_MCP_SESSIONS) {
+                            auto oldestIt = _sseSessions.end();
+                            auto oldestTime = std::chrono::steady_clock::time_point::max();
+                            for (auto it = _sseSessions.begin(); it != _sseSessions.end(); ++it) {
+                                if (it->second->activeStreams.load() == 0 &&
+                                    it->second->lastActive < oldestTime) {
+                                    oldestTime = it->second->lastActive;
+                                    oldestIt = it;
+                                }
+                            }
+                            if (oldestIt == _sseSessions.end()) {
+                                for (auto it = _sseSessions.begin(); it != _sseSessions.end(); ++it) {
+                                    if (it->second->lastActive < oldestTime) {
+                                        oldestTime = it->second->lastActive;
+                                        oldestIt = it;
+                                    }
+                                }
+                            }
+                            if (oldestIt != _sseSessions.end()) {
+                                std::string evictedId = oldestIt->first;
+                                oldestIt->second->closed.store(true);
+                                oldestIt->second->cv.notify_all();
+                                TaskRegistry::getInstance().removeSession(evictedId);
+                                _sseSessions.erase(oldestIt);
+                                std::cout << "[WebServer] Evicted oldest idle MCP session: " << evictedId << std::endl;
+                            }
+                        }
+                        session = std::make_shared<SseSession>();
+                        session->id = sessionId;
+                        session->profile = profile;
+                        session->isStreamableHttp = true;
+                        session->createdAt = std::chrono::steady_clock::now();
+                        session->lastActive = session->createdAt;
+                        _sseSessions[sessionId] = session;
+                    }
+                }
+                TaskRegistry::getInstance().registerSession(sessionId, req.remote_addr);
+            } else {
+                session = createMcpSession(profile, isStreamable, req.remote_addr);
+                sessionId = session->id;
+            }
         }
 
         res.set_header("Content-Type", "text/event-stream");
@@ -10870,23 +10932,36 @@ void WebServer::setupRoutes() {
         res.set_header("Access-Control-Expose-Headers", "Mcp-Session-Id");
         res.set_header("Mcp-Session-Id", session->id);
 
+        session->activeStreams.fetch_add(1);
+        auto releasedOnce = std::make_shared<std::atomic<bool>>(false);
+
         auto provider = [session, isStreamable, initialSent = false](size_t offset, httplib::DataSink& sink) mutable -> bool {
             (void)offset;
             if (!sink.is_writable() || session->closed.load()) {
                 return false;
             }
 
+            auto writeFrame = [&](const std::string& payload) -> bool {
+                if (!sink.write(payload.data(), payload.size())) {
+                    return false;
+                }
+                session->touch();
+                TaskRegistry::getInstance().touchSession(session->id);
+                return true;
+            };
+
+            const bool streamableMode = isStreamable || session->isStreamableHttp;
             if (!initialSent) {
                 initialSent = true;
-                if (!isStreamable) {
+                if (!streamableMode) {
                     // Legacy HTTP+SSE (2024-11-05): emit endpoint announcement
                     std::string endpointMsg = "event: endpoint\ndata: /message?sessionId=" + session->id + (!session->profile.empty() ? ("&profile=" + session->profile) : "") + "\n\n";
-                    return sink.write(endpointMsg.data(), endpointMsg.size());
+                    return writeFrame(endpointMsg);
                 } else {
                     // Streamable HTTP (2025-03-26): NEVER emit event: endpoint!
                     // Flush immediate keepalive comment so HTTP headers & connection are established
                     std::string ping = ": keepalive\n\n";
-                    return sink.write(ping.data(), ping.size());
+                    return writeFrame(ping);
                 }
             }
 
@@ -10901,7 +10976,7 @@ void WebServer::setupRoutes() {
 
             if (session->messageQueue.empty()) {
                 std::string ping = ": keepalive\n\n";
-                return sink.write(ping.data(), ping.size());
+                return writeFrame(ping);
             }
 
             std::string msg = session->messageQueue.front();
@@ -10909,13 +10984,18 @@ void WebServer::setupRoutes() {
             lock.unlock();
 
             std::string sseData = "event: message\ndata: " + msg + "\n\n";
-            return sink.write(sseData.data(), sseData.size());
+            return writeFrame(sseData);
         };
 
-        auto releaser = [this, sessionId, session, isStreamable](bool success) {
+        auto releaser = [this, sessionId, session, isStreamable, releasedOnce](bool success) {
             (void)success;
+            if (releasedOnce->exchange(true)) {
+                return;
+            }
+            session->activeStreams.fetch_sub(1);
             session->touch();
-            if (!isStreamable) {
+            const bool streamableMode = isStreamable || session->isStreamableHttp;
+            if (!streamableMode) {
                 session->closed.store(true);
                 session->cv.notify_all();
                 std::lock_guard<std::mutex> lock(_sessionsMutex);
@@ -11002,9 +11082,18 @@ void WebServer::setupRoutes() {
                             auto oldestIt = _sseSessions.end();
                             auto oldestTime = std::chrono::steady_clock::time_point::max();
                             for (auto it = _sseSessions.begin(); it != _sseSessions.end(); ++it) {
-                                if (it->second->lastActive < oldestTime) {
+                                if (it->second->activeStreams.load() == 0 &&
+                                    it->second->lastActive < oldestTime) {
                                     oldestTime = it->second->lastActive;
                                     oldestIt = it;
+                                }
+                            }
+                            if (oldestIt == _sseSessions.end()) {
+                                for (auto it = _sseSessions.begin(); it != _sseSessions.end(); ++it) {
+                                    if (it->second->lastActive < oldestTime) {
+                                        oldestTime = it->second->lastActive;
+                                        oldestIt = it;
+                                    }
                                 }
                             }
                             if (oldestIt != _sseSessions.end()) {
@@ -12824,9 +12913,18 @@ std::shared_ptr<SseSession> WebServer::createMcpSession(const std::string& profi
         auto oldestIt = _sseSessions.end();
         auto oldestTime = std::chrono::steady_clock::time_point::max();
         for (auto it = _sseSessions.begin(); it != _sseSessions.end(); ++it) {
-            if (it->second->lastActive < oldestTime) {
+            if (it->second->activeStreams.load() == 0 &&
+                it->second->lastActive < oldestTime) {
                 oldestTime = it->second->lastActive;
                 oldestIt = it;
+            }
+        }
+        if (oldestIt == _sseSessions.end()) {
+            for (auto it = _sseSessions.begin(); it != _sseSessions.end(); ++it) {
+                if (it->second->lastActive < oldestTime) {
+                    oldestTime = it->second->lastActive;
+                    oldestIt = it;
+                }
             }
         }
         if (oldestIt != _sseSessions.end()) {
@@ -12889,8 +12987,9 @@ size_t WebServer::reapIdleMcpSessions(std::chrono::seconds maxIdle) {
         std::lock_guard<std::mutex> lock(_sessionsMutex);
         for (auto it = _sseSessions.begin(); it != _sseSessions.end();) {
             auto& session = it->second;
-            bool isIdle = (now - session->lastActive) > maxIdle;
             bool isClosed = session->closed.load();
+            bool hasLiveStream = (maxIdle.count() > 0 && session->activeStreams.load() > 0);
+            bool isIdle = !hasLiveStream && ((now - session->lastActive) > maxIdle);
             if (isIdle || isClosed) {
                 toClose.push_back(session);
                 TaskRegistry::getInstance().removeSession(it->first);

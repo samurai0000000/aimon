@@ -51,6 +51,7 @@ struct SseSession {
     std::mutex mutex;
     std::condition_variable cv;
     std::atomic<bool> closed{false};
+    std::atomic<int> activeStreams{0};
 
     void touch() {
         lastActive = std::chrono::steady_clock::now();
@@ -90,6 +91,10 @@ public:
 
     void setEdaBridge(EdaBridge* edaBridge) {
         _edaBridge = edaBridge;
+    }
+
+    void setAntigravityRecoveryCallback(RefreshCallback onRecover) {
+        _onRecoverAntigravity = std::move(onRecover);
     }
 
     void setConfigManager(ConfigManager* configManager) {
@@ -221,6 +226,7 @@ private:
     HistoryStore& _historyStore;
     WebConfig _config;
     RefreshCallback _onRefresh;
+    RefreshCallback _onRecoverAntigravity;
     McpServer* _mcpServer = nullptr;
     TcpGateway* _tcpGateway = nullptr;
     InsightEngine* _insightEngine = nullptr;

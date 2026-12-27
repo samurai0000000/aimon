@@ -351,6 +351,7 @@ int main(int argc, char* argv[]) {
     EdaBridge edaBridge(cfg.eda);
     int64_t lastEdaProbeEpoch = 0;
     std::mutex pollMutex;
+    std::atomic<int64_t> lastAgRecoverAttemptMs{0};
 
     auto pollOnce = [&]() {
         std::lock_guard<std::mutex> pollLock(pollMutex);
@@ -409,6 +410,47 @@ int main(int argc, char* argv[]) {
         }
     };
 
+    auto recoverAntigravityIfNeeded = [&]() {
+        if (stateStore.getStatus().antigravity.isRunning) {
+            return;
+        }
+        auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t prevMs = lastAgRecoverAttemptMs.load();
+        if (prevMs > 0 && (nowMs - prevMs) < 5000) {
+            return;
+        }
+        if (!agCollector.hasCandidateProcess()) {
+            return;
+        }
+        if (!lastAgRecoverAttemptMs.compare_exchange_strong(prevMs, nowMs)) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> pollLock(pollMutex);
+        if (stateStore.getStatus().antigravity.isRunning) {
+            return;
+        }
+        AntigravityStatus ag = agCollector.fetchStatus();
+        if (!ag.isRunning) {
+            return;
+        }
+        stateStore.updateAntigravity(ag);
+        AggregateStatus updated = stateStore.getStatus();
+        if (cfg.history.enabled) {
+            historyStore.recordSnapshot(updated);
+        }
+        if (cfg.insights.enabled) {
+            insightEngine.ingestLiveStatus(updated);
+        }
+        if (mqttPublisher) {
+            mqttPublisher->publishState(updated);
+        }
+        if (g_console) {
+            g_console->updateHeader();
+        }
+    };
+
     if (command == "mcp") {
         // Initial synchronous poll for stdio MCP mode
         pollOnce();
@@ -416,9 +458,26 @@ int main(int argc, char* argv[]) {
         // Start background polling thread
         std::thread pollerThread([&]() {
             while (!g_shutdown) {
-                std::unique_lock<std::mutex> lock(g_cvMutex);
-                int waitSec = cfg.polling.baseIntervalSec;
-                if (g_cv.wait_for(lock, std::chrono::seconds(waitSec), [] { return g_shutdown.load(); })) {
+                int waitSec = std::max(5, cfg.polling.baseIntervalSec);
+                if (stateStore.getStatus().antigravity.isRunning &&
+                    cfg.polling.activeIntervalSec > 0 &&
+                    cfg.polling.activeIntervalSec < waitSec) {
+                    waitSec = std::max(5, cfg.polling.activeIntervalSec);
+                }
+                int elapsed = 0;
+                while (!g_shutdown && elapsed < waitSec) {
+                    int sliceSec = std::min(5, waitSec - elapsed);
+                    std::unique_lock<std::mutex> lock(g_cvMutex);
+                    if (g_cv.wait_for(lock, std::chrono::seconds(sliceSec), [] { return g_shutdown.load(); })) {
+                        break;
+                    }
+                    lock.unlock();
+                    elapsed += sliceSec;
+                    if (elapsed < waitSec && !stateStore.getStatus().antigravity.isRunning) {
+                        recoverAntigravityIfNeeded();
+                    }
+                }
+                if (g_shutdown) {
                     break;
                 }
                 pollOnce();
@@ -434,6 +493,7 @@ int main(int argc, char* argv[]) {
 
         McpServer mcpServer(stateStore, &dynamicRegistry, &tcpGateway);
         mcpServer.setEdaBridge(&edaBridge);
+        mcpServer.setAntigravityRecoveryCallback(recoverAntigravityIfNeeded);
         if (cfg.insights.enabled) {
             mcpServer.setInsightEngine(&insightEngine);
         }
@@ -466,6 +526,7 @@ int main(int argc, char* argv[]) {
 
     McpServer mcpServer(stateStore, &dynamicRegistry, &tcpGateway);
     mcpServer.setEdaBridge(&edaBridge);
+    mcpServer.setAntigravityRecoveryCallback(recoverAntigravityIfNeeded);
     if (cfg.insights.enabled) {
         mcpServer.setInsightEngine(&insightEngine);
     }
@@ -476,6 +537,7 @@ int main(int argc, char* argv[]) {
         pollOnce();
     }, &mcpServer, &tcpGateway);
     webServer.setEdaBridge(&edaBridge);
+    webServer.setAntigravityRecoveryCallback(recoverAntigravityIfNeeded);
     webServer.setConfigManager(&configMgr);
     webServer.setGatewayConfig(cfg.gateway);
     if (cfg.insights.enabled) {
@@ -533,15 +595,30 @@ int main(int argc, char* argv[]) {
     // Background poller thread
     std::thread pollerThread([&]() {
         while (!g_shutdown) {
-            std::unique_lock<std::mutex> lock(g_cvMutex);
-
             AggregateStatus current = stateStore.getStatus();
-            int waitSec = cfg.polling.baseIntervalSec;
-            if (!current.antigravity.isRunning && !current.cursor.isAuthenticated) {
-                waitSec = cfg.polling.idleIntervalSec;
+            int waitSec = std::max(5, cfg.polling.baseIntervalSec);
+            if (current.antigravity.isRunning &&
+                cfg.polling.activeIntervalSec > 0 &&
+                cfg.polling.activeIntervalSec < waitSec) {
+                waitSec = std::max(5, cfg.polling.activeIntervalSec);
+            } else if (!current.antigravity.isRunning && !current.cursor.isAuthenticated) {
+                waitSec = std::max(5, cfg.polling.idleIntervalSec);
             }
 
-            if (g_cv.wait_for(lock, std::chrono::seconds(waitSec), [] { return g_shutdown.load(); })) {
+            int elapsed = 0;
+            while (!g_shutdown && elapsed < waitSec) {
+                int sliceSec = std::min(5, waitSec - elapsed);
+                std::unique_lock<std::mutex> lock(g_cvMutex);
+                if (g_cv.wait_for(lock, std::chrono::seconds(sliceSec), [] { return g_shutdown.load(); })) {
+                    break;
+                }
+                lock.unlock();
+                elapsed += sliceSec;
+                if (elapsed < waitSec && !stateStore.getStatus().antigravity.isRunning) {
+                    recoverAntigravityIfNeeded();
+                }
+            }
+            if (g_shutdown) {
                 break;
             }
 
